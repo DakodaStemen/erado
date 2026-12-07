@@ -4,7 +4,7 @@
 
 ## Setup
 
-Needs Python 3.10+ and [uv](https://docs.astral.sh/uv/).
+Needs Python 3.11+ and [uv](https://docs.astral.sh/uv/).
 
 ```sh
 make setup   # .venv with the package, pytest, ruff, build and twine (safe to re-run)

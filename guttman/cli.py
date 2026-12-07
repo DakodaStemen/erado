@@ -194,7 +194,7 @@ def main(argv=None) -> int:
             report = {
                 "tool": "guttman",
                 "version": __version__,
-                "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                "generated_utc": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
                 "method": args.method,
                 "legacy_method": args.method in LEGACY_METHODS,
                 "passes": len(passes),

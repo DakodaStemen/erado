@@ -5,12 +5,16 @@ Overwriting a file only destroys the old bytes if the stack below honours
 doesn't. They are heuristics: a missing warning is NOT a guarantee.
 """
 import os
+import re
 from dataclasses import dataclass
 
 COW_FS = {"btrfs", "zfs", "bcachefs", "nilfs2", "f2fs"}
 JOURNAL_FS = {"ext3", "ext4", "xfs", "jfs", "reiserfs", "ntfs", "ntfs3"}
-VOLATILE_OR_LAYERED = {"overlay", "overlayfs", "aufs", "tmpfs", "ramfs"}
-NETWORK_FS = {"nfs", "nfs4", "cifs", "smb3", "smbfs", "sshfs", "fuse.sshfs", "ceph", "glusterfs"}
+LAYERED_FS = {"overlay", "overlayfs", "aufs"}
+VOLATILE_FS = {"tmpfs", "ramfs"}
+VOLATILE_OR_LAYERED = LAYERED_FS | VOLATILE_FS
+NETWORK_FS = {"nfs", "nfs4", "cifs", "smb3", "smbfs", "sshfs", "fuse.sshfs", "ceph", "glusterfs",
+              "9p", "virtiofs", "vboxsf", "lustre", "afs"}
 
 
 @dataclass
@@ -22,7 +26,9 @@ class Finding:
 
 # Findings that mean "overwriting this file cannot be relied on" or "we cannot
 # tell". The CLI refuses these unless --force-unsafe is given (fail closed).
-BLOCKING_CODES = frozenset({"ssd", "cow", "unknown-fs", "device-unknown", "unsupported"})
+BLOCKING_CODES = frozenset({
+    "ssd", "cow", "layered", "network", "unknown-fs", "device-unknown", "unsupported",
+})
 
 
 def blocking(findings):
@@ -38,6 +44,14 @@ class Mount:
     options: str
 
 
+_OCTAL = re.compile(r"\\([0-7]{3})")
+
+
+def _unescape(field: str) -> str:
+    """mountinfo escapes space, tab, newline and backslash as octal (\\040 ...)."""
+    return _OCTAL.sub(lambda m: chr(int(m.group(1), 8)), field)
+
+
 def parse_mountinfo(text: str) -> list[Mount]:
     mounts = []
     for line in text.splitlines():
@@ -47,7 +61,7 @@ def parse_mountinfo(text: str) -> list[Mount]:
         lf, rf = left.split(), right.split()
         if len(lf) < 6 or len(rf) < 2:
             continue
-        mp = lf[4].replace("\\040", " ")
+        mp = _unescape(lf[4])
         opts = lf[5] + "," + (rf[2] if len(rf) > 2 else "")
         mounts.append(Mount(mp, rf[0], rf[1], opts))
     return mounts
@@ -123,9 +137,14 @@ def analyze_fs(fstype: str, options: str) -> list[Finding]:
         f.append(Finding("info", "journal",
             f"{fstype} journals metadata (file names, sizes, timestamps); "
             "these are not overwritten by shredding."))
-    if fstype in VOLATILE_OR_LAYERED:
+    if fstype in LAYERED_FS:
         f.append(Finding("warn", "layered",
-            f"{fstype}: writes may land in a different layer/RAM than the file you named."))
+            f"{fstype}: a union filesystem; a write to a file from a lower layer is copied up "
+            "and the original stays in the lower layer."))
+    elif fstype in VOLATILE_FS:
+        f.append(Finding("warn", "volatile",
+            f"{fstype} lives in RAM (and possibly swap): overwriting reaches the pages, but "
+            "swap or hibernation images can hold other copies."))
     if fstype in NETWORK_FS or fstype.startswith("fuse"):
         f.append(Finding("warn", "network",
             f"{fstype}: the remote server/backing store decides what happens to old bytes."))

@@ -12,7 +12,7 @@ The tool overwrites files in place on Linux. It runs on machines where installin
 
 ## Decision
 
-- Write it in Python 3.10+ using only the standard library at runtime (`pyproject.toml` lists no runtime dependencies).
+- Write it in Python 3.11+ using only the standard library at runtime (`pyproject.toml` lists no runtime dependencies).
 - Package with setuptools; the console script is `guttman` (`guttman.cli:main`).
 - Detect storage type and filesystem first (`guttman/detect.py`) and refuse with exit code 2 where overwriting cannot work, unless `--force-unsafe` is given.
 - Test with pytest, including a btrfs loop-mount test for copy-on-write behavior; lint with ruff; publish through PyPI Trusted Publishing (no stored token).
@@ -35,4 +35,4 @@ The tool overwrites files in place on Linux. It runs on machines where installin
 **Negative**
 
 - Linux only; the loop-mount test needs root-capable tools and is skipped without them.
-- Python 3.10 is the floor.
+- Python 3.11 is the floor (3.10 reached end of life in October 2026).

@@ -105,7 +105,12 @@ class Shredder:
                 print(f"  {path}: symlink removed (target untouched)")
             return
 
-        st = os.stat(path)
+        # lstat, not stat: only a regular file may be overwritten. Device nodes,
+        # FIFOs and sockets are refused (writing to a block device would
+        # destroy the whole device, not one file).
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"not a regular file (mode {stat.filemode(st.st_mode)}); refusing")
         size = st.st_size
         rec["size"] = size
         rec["sparse"] = (st.st_blocks * 512) < size
@@ -134,11 +139,24 @@ class Shredder:
             restore_mode = stat.S_IMODE(st.st_mode)
             os.chmod(path, restore_mode | stat.S_IWUSR)
 
-        if size == 0:
+        try:
+            self._shred_regular(path, passes, rec, st)
+        except BaseException:
+            # The file is still there (nothing is unlinked on failure): put
+            # its original permissions back.
+            if restore_mode is not None:
+                try:
+                    os.chmod(path, restore_mode)
+                except OSError:
+                    pass
+            raise
+
+    def _shred_regular(self, path, passes, rec, st):
+        if st.st_size == 0:
             if self.verbose:
                 print(f"  {path}: empty, skipping passes")
             rec.update(bytes_written=0, data_bytes=0)
-            self._remove(path, rec)
+            self._remove_checked(path, rec, st)
             rec["status"] = "shredded"
             return
 
@@ -149,13 +167,18 @@ class Shredder:
             fd = self._open(path, rec)
         except OSError as exc:
             print(f"guttman: cannot open {path}: {exc}", file=sys.stderr)
-            if restore_mode is not None:
-                os.chmod(path, restore_mode)
             if self.progress:
                 self.progress.finish_file(path, False)
             raise
 
         try:
+            # Identity check on the descriptor we will actually write to: the
+            # path may have been swapped for another file after the lstat.
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
+                raise OSError(errno.ESTALE, f"{path} changed while opening; refusing")
+            size = fst.st_size  # the size now, not the size at lstat time
+            rec["size"] = size
             extents = self._extents(fd, size)
             data_bytes = sum(e - s for s, e in extents)
             rec["data_bytes"] = data_bytes
@@ -182,10 +205,20 @@ class Shredder:
             if self.progress:
                 self.progress.finish_file(path, ok)
 
-        self._remove(path, rec)
+        self._remove_checked(path, rec, st)
         rec["status"] = "shredded"
         if self.verbose:
             print(f"  {path}: deleted")
+
+    def _remove_checked(self, path, rec, st):
+        """Unlink `path` only if it still names the inode we shredded."""
+        try:
+            now = os.lstat(path)
+        except OSError as exc:
+            raise OSError(exc.errno, f"{path} vanished before unlink: {exc.strerror}") from exc
+        if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino) or not stat.S_ISREG(now.st_mode):
+            raise OSError(errno.ESTALE, f"{path} was replaced after shredding; left in place")
+        self._remove(path, rec)
 
     # ------------------------------------------------------------------
     def _open(self, path, rec):
@@ -285,7 +318,10 @@ class Shredder:
         # Drop cached pages so the read-back hits the device, not RAM.
         # Best effort: some filesystems ignore the hint.
         if hasattr(os, "posix_fadvise"):
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            except OSError:
+                pass
         h = hashlib.blake2b(digest_size=16)
         extents = self._extents(fd, size)
         total = sum(e - s for s, e in extents)
@@ -309,20 +345,23 @@ class Shredder:
         """Rename to random names (so the original name is not left in the
         directory entry), then unlink. Old names may persist in journals."""
         cur = path
+        if rmdir and any(True for _ in os.scandir(path)):
+            # Do not rename a directory we are not going to remove.
+            raise OSError(errno.ENOTEMPTY, os.strerror(errno.ENOTEMPTY))
         if self.scrub_names:
-            try:
-                cur = self._scrub_name(path)
-                rec["renamed"] = cur != path
-            except OSError as exc:
-                self._warn(f"{path}: could not scrub file name: {exc}")
+            cur = self._scrub_name(path)
+            rec["renamed"] = cur != path
         try:
             (os.rmdir if rmdir else os.unlink)(cur)
         except OSError as exc:
             if cur != path:
                 raise OSError(exc.errno, f"{exc.strerror} (renamed to {cur})") from exc
             raise
+        self._fsync_dir(os.path.dirname(cur) or ".")
 
     def _scrub_name(self, path):
+        """Rename to random names; returns the name the entry has now, even
+        when a rename fails part-way (so the caller unlinks the right name)."""
         d, base = os.path.split(path)
         cur = path
         length = min(max(len(os.fsencode(base)), 8), 200)
@@ -333,7 +372,11 @@ class Shredder:
                     break
             else:
                 break
-            os.rename(cur, new)
+            try:
+                os.rename(cur, new)
+            except OSError as exc:
+                self._warn(f"{path}: could not scrub file name: {exc}")
+                break
             cur = new
             self._fsync_dir(d or ".")
         return cur
@@ -353,9 +396,27 @@ class Shredder:
 
     # ------------------------------------------------------------------
     def shred_directory(self, path: str, passes: list) -> int:
-        """Shred everything under path. Returns the number of failures."""
+        """Shred everything under path. Returns the number of failures.
+
+        Does not cross into other filesystems (their storage was not checked
+        by the caller) and skips directories whose real location is no longer
+        under `path` (a parent swapped for a symlink mid-walk). The second
+        check narrows, but cannot close, that race: the walk is path-based.
+        """
         failures = 0
+        root_dev = os.lstat(path).st_dev
+        root_real = os.path.realpath(path)
         for dirpath, dirs, files in os.walk(path, topdown=False):
+            try:
+                same_dev = os.lstat(dirpath).st_dev == root_dev
+            except OSError:
+                same_dev = False
+            expected = os.path.normpath(os.path.join(root_real, os.path.relpath(dirpath, path)))
+            if not same_dev or os.path.realpath(dirpath) != expected:
+                failures += 1
+                print(f"guttman: error: skipping {dirpath}: different filesystem or "
+                      "location changed during the walk", file=sys.stderr)
+                continue
             # symlinks to directories show up in dirs; treat them as links
             for d in dirs:
                 dp = os.path.join(dirpath, d)
