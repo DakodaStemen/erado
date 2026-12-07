@@ -4,6 +4,17 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ## [Unreleased]
 
+### Security
+
+- 2026-12-07: Only regular files are overwritten. Device nodes, FIFOs and sockets are refused; previously `erado /dev/sdX` would have written to the device.
+- 2026-12-07: Re-check device+inode after open and before unlink; a file swapped for another (or a symlink) after the first stat is no longer written or removed. Size is taken from the opened descriptor.
+- 2026-12-07: A failed rename during name scrubbing no longer leaves the file behind under an intermediate random name; the entry is unlinked under its current name.
+- 2026-12-07: A directory that cannot be removed (not empty) is no longer renamed first. The directory fsync now also follows the final unlink.
+- 2026-12-07: Recursive mode no longer descends into other filesystems and skips directories whose real path left the tree.
+- 2026-12-07: Failure after chmod of a read-only file restores its original permissions.
+- 2026-12-07: overlayfs/aufs and network/FUSE filesystems (now also 9p, virtiofs, vboxsf, lustre, afs) are blocking findings (exit 2 unless `--force-unsafe`). tmpfs/ramfs get their own `volatile` warning.
+- 2026-12-07: mountinfo octal escapes (tab, backslash, any `\NNN`) are decoded, not just `\040`.
+
 ### Added
 
 - 2026-11-03: Engineering baseline: `CONTRIBUTING.md`, PR and issue templates, `.editorconfig`, `.gitattributes`, markdownlint config, pre-commit config, `docs/adr/` with ADR-0001, and a `Makefile` with `setup`, `lint`, `test`, `build` and `ci`.
@@ -13,6 +24,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 - 2026-12-20: Renamed the project, Python package and console script from `guttman` to `erado` to match the repository. Update scripts that call `guttman`.
 - 2026-11-03: The CI workflow gets `concurrency`, job timeouts and no persisted checkout credentials; the publish workflow gets job timeouts only. Dependabot is now weekly (pip) and monthly (Actions), grouped, one open PR each, 7-day cooldown.
+- 2026-12-07: CI tests Python 3.10 and 3.14 plus the versions in between; the 3.10 floor is kept (the hardening code uses no 3.11-only APIs).
+- 2026-12-07: Every GitHub Action is pinned to a commit SHA; publish checkout no longer persists credentials.
 
 ## [0.3.0] - Unreleased
 

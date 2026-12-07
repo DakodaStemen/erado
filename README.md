@@ -14,16 +14,17 @@ Overwrites a file in place, optionally reads each pass back, scrubs the file nam
 > **When NOT to use Erado**
 > Per-file overwrite is **not a reliable way to destroy data** on:
 >
-> | Situation | Why | What Erado does | Use instead |
-> |---|---|---|---|
-> | **SSD, NVMe, SD/eMMC, USB flash** | The flash translation layer remaps writes; old cells survive ([Wei et al., FAST'11](https://www.usenix.org/legacy/event/fast11/tech/full_papers/Wei.pdf)) | Blocks (exit 2) when flash/non-rotational is detected | `nvme sanitize`, `hdparm --security-erase`, `blkdiscard -s`, or encrypt-then-destroy-key |
-> | **btrfs, ZFS, bcachefs, f2fs, nilfs2** | Copy-on-write: writes go to new blocks, old ones are freed, not erased (see the [loop-mount test](tests/test_cow_loop.py)) | Blocks (exit 2) | Device-level methods; delete snapshots |
-> | **Storage erado cannot identify** (unknown filesystem or device, non-Linux) | Unknown means unsafe | Blocks (exit 2) | `erado advise` |
-> | **ext3/ext4 `data=journal`, overlay/aufs/tmpfs/ramfs, network and FUSE filesystems** | File data may also live in a journal, another layer, or on a remote server | Overlay/tmpfs/ramfs/`data=journal` warn only and proceed. Network and FUSE mounts warn on their own, but they usually also trigger the blocking `device-unknown` finding (no identifiable backing block device), so in practice they exit 2 unless `--force-unsafe` is given. `--strict` turns warnings into exit 2 | Handle each copy; use device-level methods |
-> | **Snapshots, backups, swap, caches** | Other copies exist outside the file | **Cannot be detected**; no warning, no block | Handle each copy; full-disk encryption + key destruction |
-> | **Anything needing a compliance attestation** | Erado is best-effort and uncertified | Not detectable | A sanitization process per [NIST SP 800-88 Rev. 2](https://csrc.nist.gov/pubs/sp/800/88/r2/final) |
+> | Situation | Why | Use instead |
+> |---|---|---|
+> | **SSD, NVMe, SD/eMMC, USB flash** | The flash translation layer remaps writes; old cells survive ([Wei et al., FAST'11](https://www.usenix.org/legacy/event/fast11/tech/full_papers/Wei.pdf)) | `nvme sanitize`, `hdparm --security-erase`, `blkdiscard -s`, or encrypt-then-destroy-key |
+> | **btrfs, ZFS, bcachefs, f2fs, nilfs2** | Copy-on-write: writes go to new blocks, old ones are freed, not erased (see the [loop-mount test](tests/test_cow_loop.py)) | Device-level methods; delete snapshots |
+> | **Snapshots, backups, journals, swap, caches** | Other copies exist outside the file | Handle each copy; full-disk encryption + key destruction |
+> | **overlayfs, aufs** | A write to a lower-layer file is copied up; the original stays in the lower layer | Shred inside the image/volume the layer comes from |
+> | **NFS, CIFS, FUSE, 9p, virtiofs and other network/remote filesystems** | The remote side decides what happens to old bytes | Ask the storage owner |
+> | **Storage erado cannot identify** | Unknown means unsafe | `erado advise` |
+> | **Anything needing a compliance attestation** | Erado is best-effort and uncertified | A sanitization process per [NIST SP 800-88 Rev. 2](https://csrc.nist.gov/pubs/sp/800/88/r2/final) |
 >
-> Erado exits with code 2 on the *blocking* rows (flash, copy-on-write, unidentifiable storage) unless you pass `--force-unsafe`. Warn-only findings (overlay, tmpfs, ramfs, `data=journal`) do not block; network and FUSE mounts warn but usually also raise the blocking `device-unknown`, so they exit 2 unless `--force-unsafe` is given. `--strict` still rejects warning-level findings even with `--force-unsafe`. Undetectable copies are never reported.
+> Erado **exits with code 2** on every row except snapshots/backups/journals and attestation (it cannot see those) unless you pass `--force-unsafe`. tmpfs/ramfs only warn (the data is in RAM, but swap can hold copies).
 
 ## Install
 
@@ -129,7 +130,7 @@ SATA gets `hdparm --user-master u --security-erase`; LUKS volumes get `cryptsetu
 
 ## Read-back check
 
-With `--readback`, after each pass the file is `fsync`ed, its page cache is dropped (`posix_fadvise(DONTNEED)`), and it is read back and compared to a BLAKE2b digest computed while writing (works for random passes without storing them). A mismatch keeps the file and exits 1.
+With `--readback`, after each pass the file is `fsync`ed, its page cache is dropped (`posix_fadvise(DONTNEED)`, a hint some filesystems ignore), and it is read back and compared to a BLAKE2b digest computed while writing (works for random passes without storing them). A mismatch keeps the file and exits 1.
 
 > [!WARNING]
 > The read-back check confirms what the OS/device **returns for that logical address**. It catches I/O errors and silent corruption. It does **not** prove physical erasure: a remapping layer (flash, CoW) can answer correctly while old copies remain.
@@ -141,12 +142,14 @@ With `--readback`, after each pass the file is `fsync`ed, its page cache is drop
 ## Behaviour notes
 
 - **Symlinks** are removed, never followed.
+- **Only regular files** are overwritten. Device nodes, FIFOs and sockets are refused with an error (never opened for writing). The path is re-checked against the opened file (device + inode) before writing and again before unlink; if it was swapped meanwhile, nothing is written or unlinked.
 - **Hard links:** all names see the overwritten data; warns (fails under `--strict`).
 - **Sparse files:** only allocated extents are overwritten, via `SEEK_DATA`/`SEEK_HOLE`.
 - **File names** are renamed to random names (3 rounds) before unlink. Old names can persist in journals.
 - **Read-only files** are made owner-writable, then shredded.
 - **Interrupted shreds** leave indeterminate content; do not treat as deleted.
-- **Recursive mode** checks the storage of the top-level path only.
+- **Recursive mode** checks the storage of the top-level path only, and does not descend into other filesystems (counted as failures). The walk is path-based: it skips a directory whose real location moved outside the tree, which narrows but does not eliminate a race with a hostile local process that can rename directories under you.
+- **Failure keeps the file.** After any error the file is not unlinked and its original permissions are restored; its content may be partly overwritten.
 
 Details and limits: [THREAT_MODEL.md](THREAT_MODEL.md) (adversary tiers, media matrix).
 

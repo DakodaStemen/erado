@@ -14,9 +14,9 @@ def _patch(monkeypatch, findings):
     monkeypatch.setattr(cli, "analyze_path", lambda path: list(findings))
 
 
-@pytest.mark.parametrize("code", ["ssd", "cow", "unknown-fs", "device-unknown", "unsupported"])
+@pytest.mark.parametrize("code", ["ssd", "cow", "layered", "network", "unknown-fs", "device-unknown", "unsupported"])
 def test_refuses_blocking_storage(tmp_path, monkeypatch, code):
-    _patch(monkeypatch, [_f("warn" if code in ("ssd", "cow") else "info", code)])
+    _patch(monkeypatch, [_f("warn" if code in ("ssd", "cow", "layered", "network") else "info", code)])
     f = tmp_path / "a"
     f.write_bytes(b"secret")
     assert cli.main(["-q", str(f)]) == cli.EXIT_REFUSED
@@ -48,14 +48,14 @@ def test_dry_run_reports_refusal_and_changes_nothing(tmp_path, monkeypatch, caps
 
 
 def test_non_blocking_warning_proceeds_without_strict(tmp_path, monkeypatch):
-    _patch(monkeypatch, [_f("warn", "network")])
+    _patch(monkeypatch, [_f("warn", "volatile")])
     f = tmp_path / "a"
     f.write_bytes(b"s")
     assert cli.main(["-q", str(f)]) == 0 and not f.exists()
 
 
 def test_strict_fails_on_any_warning_and_shreds_nothing(tmp_path, monkeypatch):
-    _patch(monkeypatch, [_f("warn", "network")])
+    _patch(monkeypatch, [_f("warn", "volatile")])
     f = tmp_path / "a"
     f.write_bytes(b"s")
     assert cli.main(["-q", "--strict", str(f)]) == cli.EXIT_REFUSED

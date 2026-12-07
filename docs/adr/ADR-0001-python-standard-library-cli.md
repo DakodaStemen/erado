@@ -14,7 +14,7 @@ The tool overwrites files in place on Linux. It runs on machines where installin
 
 - Write it in Python 3.10+ using only the standard library at runtime (`pyproject.toml` lists no runtime dependencies).
 - Package with setuptools; the console script is `erado` (`erado.cli:main`).
-- Detect storage type and filesystem first (`erado/detect.py`) and refuse with exit code 2 on SSD/NVMe/flash, copy-on-write filesystems and storage it cannot identify, unless `--force-unsafe` is given. Other findings (overlayfs, network/FUSE, tmpfs, journaling) only warn; `--strict` turns warnings into failures.
+- Detect storage type and filesystem first (`erado/detect.py`) and refuse with exit code 2 where overwriting cannot work, unless `--force-unsafe` is given.
 - Test with pytest, including a btrfs loop-mount test for copy-on-write behavior; lint with ruff; publish through PyPI Trusted Publishing (no stored token).
 
 ## Alternatives considered
@@ -35,4 +35,4 @@ The tool overwrites files in place on Linux. It runs on machines where installin
 **Negative**
 
 - Linux only; the loop-mount test needs root-capable tools and is skipped without them.
-- Python 3.10 is the floor.
+- Python 3.10 is the floor (the code uses no 3.11-only syntax or stdlib APIs); CI tests 3.10 through 3.14.
