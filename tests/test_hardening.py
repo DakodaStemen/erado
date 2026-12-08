@@ -307,3 +307,55 @@ def test_mountinfo_octal_escapes():
     line = "40 25 0:30 / /mnt/my\\040disk\\011x\\134y rw - ext4 /dev/sdb1 rw\n"
     (m,) = detect.parse_mountinfo(line)
     assert m.mountpoint == "/mnt/my disk\tx\\y"
+
+
+@pytest.mark.skipif(not hasattr(os, "O_DIRECT") or not hasattr(os, "O_NOFOLLOW"),
+                    reason="needs O_DIRECT and O_NOFOLLOW")
+def test_direct_reopen_drops_nofollow_only_on_procfs_link(tmp_path, monkeypatch):
+    """ER11-06: O_NOFOLLOW on /proc/self/fd/N always gives ELOOP; keep it on the path open only."""
+    f = tmp_path / "f"
+    f.write_bytes(b"x" * 8192)
+    seen = {}
+    real_open = os.open
+
+    def spy(p, flags, *a, **k):
+        seen[os.fspath(p)] = flags
+        return real_open(p, flags, *a, **k)
+
+    monkeypatch.setattr(os, "open", spy)
+    s = Shredder(io_mode="direct")
+    rec = {}
+    try:
+        fd = s._open(str(f), rec)
+    except OSError:
+        pytest.skip("filesystem refused open")
+    try:
+        assert seen[str(f)] & os.O_NOFOLLOW
+        proc = [k for k in seen if k.startswith("/proc/self/fd/")]
+        assert len(proc) == 1
+        assert not seen[proc[0]] & os.O_NOFOLLOW
+        assert seen[proc[0]] & os.O_DIRECT
+    finally:
+        if s._dfd is not None:
+            os.close(s._dfd)
+        os.close(fd)
+
+
+@pytest.mark.skipif(not hasattr(os, "O_DIRECT"), reason="needs O_DIRECT")
+def test_direct_io_actually_selected_when_filesystem_supports_it(tmp_path):
+    """ER11-06 positive case: on a filesystem that accepts O_DIRECT, direct I/O is used, not O_SYNC."""
+    f = tmp_path / "f"
+    f.write_bytes(b"x" * 8192)
+    try:
+        os.close(os.open(str(f), os.O_RDWR | os.O_DIRECT))
+    except OSError:
+        pytest.skip("tmp filesystem does not support O_DIRECT")
+    s = Shredder(io_mode="direct")
+    rec = {}
+    fd = s._open(str(f), rec)
+    try:
+        assert s._dfd is not None
+        assert rec["io"].startswith("O_DIRECT")
+    finally:
+        os.close(s._dfd)
+        os.close(fd)

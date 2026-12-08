@@ -247,7 +247,10 @@ class Shredder:
                 # /proc/self/fd/N reopens the inode `fd` refers to, and the
                 # result is checked against `fd` (same dev+ino, regular file).
                 try:
-                    dfd = os.open(f"/proc/self/fd/{fd}", flags | os.O_DIRECT)
+                    # O_NOFOLLOW stays on the pathname open above; on the procfs
+                    # magic link it would always fail with ELOOP.
+                    reopen = (flags & ~getattr(os, "O_NOFOLLOW", 0)) | os.O_DIRECT
+                    dfd = os.open(f"/proc/self/fd/{fd}", reopen)
                 except OSError as exc:
                     rec["io"] = f"O_SYNC (O_DIRECT unavailable: {errno.errorcode.get(exc.errno, exc.errno)})"
                 else:
