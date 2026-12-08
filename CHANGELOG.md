@@ -2,9 +2,35 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Security
+
+- 2026-12-07: Only regular files are overwritten. Device nodes, FIFOs and sockets are refused; previously `guttman /dev/sdX` would have written to the device.
+- 2026-12-07: Re-check device+inode after open and before unlink; a file swapped for another (or a symlink) after the first stat is no longer written or removed. Size is taken from the opened descriptor.
+- 2026-12-07: A failed rename during name scrubbing no longer leaves the file behind under an intermediate random name; the entry is unlinked under its current name.
+- 2026-12-07: A directory that cannot be removed (not empty) is no longer renamed first. The directory fsync now also follows the final unlink.
+- 2026-12-07: Recursive mode no longer descends into other filesystems and skips directories whose real path left the tree.
+- 2026-12-07: `--io direct` no longer reopens by pathname (validated via `/proc/self/fd`); recursive mode prunes foreign filesystems before descent and checks each file's device; empty-file shortcut decided on `fstat`; permission restore follows the scrubbed name.
+- 2026-12-07: Failure after chmod of a read-only file restores its original permissions.
+- 2026-12-07: overlayfs/aufs and network/FUSE filesystems (now also 9p, virtiofs, vboxsf, lustre, afs) are blocking findings (exit 2 unless `--force-unsafe`). tmpfs/ramfs get their own `volatile` warning.
+- 2026-12-07: mountinfo octal escapes (tab, backslash, any `\NNN`) are decoded, not just `\040`.
+
+### Added
+
+- 2026-11-03: Engineering baseline: `CONTRIBUTING.md`, PR and issue templates, `.editorconfig`, `.gitattributes`, markdownlint config, pre-commit config, `docs/adr/` with ADR-0001, and a `Makefile` with `setup`, `lint`, `test`, `build` and `ci`.
+- 2026-11-03: CI runs a docs lint job.
+
+### Changed
+
+- 2026-12-07: Python floor is now 3.11 (3.10 is end of life); CI tests 3.11-3.14. License metadata uses the SPDX expression (needs setuptools 77+).
+- 2026-12-07: Every GitHub Action is pinned to a commit SHA; publish checkout no longer persists credentials.
+- 2026-11-03: The CI workflow gets `concurrency`, job timeouts and no persisted checkout credentials; the publish workflow gets job timeouts only. Dependabot is now weekly (pip) and monthly (Actions), grouped, one open PR each, 7-day cooldown.
+
 ## [0.3.0] - Unreleased
 
 ### Changed (behaviour)
+
 - **Fail-closed by default:** guttman now refuses (exit 2) on SSD/NVMe,
   copy-on-write filesystems (btrfs, ZFS, bcachefs, f2fs, nilfs2) and storage it
   cannot identify. Override with `--force-unsafe`. `-q` does not hide refusals.
@@ -21,6 +47,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 - Exit code 2 added for policy refusals / `--strict`.
 
 ### Added
+
 - `guttman advise PATH|DEVICE`: prints (never runs) `nvme sanitize`,
   `hdparm --security-erase`, `blkdiscard -s`, `cryptsetup luksErase` with an
   SP 800-88 Clear/Purge mapping.
@@ -31,10 +58,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 - CI: ruff, pip-audit, build check. Trusted-publishing release workflow (not run).
 
 ### Removed
+
 - `docs/demo.gif` / `docs/demo.sh` (replaced by Markdown-native examples).
 
 ## [0.2.0]
+
 - Package layout, dry-run, progress, storage warnings, read-back per pass, CI fix, docs.
 
 ## [0.1.0]
+
 - Initial release.

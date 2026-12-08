@@ -5,13 +5,13 @@ Formerly Guttman.
 **Best-effort secure file shredder for Linux with read-back verification and storage-aware warnings: tells you when overwriting cannot work (SSD, btrfs, ZFS) and what to use instead.**
 
 [![CI](https://github.com/DakodaStemen/erado/actions/workflows/ci.yml/badge.svg)](https://github.com/DakodaStemen/erado/actions/workflows/ci.yml)
-[![Python](https://img.shields.io/badge/Python-3.10+-3776AB.svg)](https://www.python.org)
+[![Python](https://img.shields.io/badge/Python-3.11+-3776AB.svg)](https://www.python.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Overwrites a file in place, optionally reads each pass back, scrubs the file name, then unlinks it. Pure standard library. **It refuses to run where overwriting cannot work**, and `guttman advise` prints the whole-device commands that do.
 
 > [!CAUTION]
-> ### When NOT to use Guttman
+> **When NOT to use Guttman**
 > Per-file overwrite is **not a reliable way to destroy data** on:
 >
 > | Situation | Why | Use instead |
@@ -19,10 +19,12 @@ Overwrites a file in place, optionally reads each pass back, scrubs the file nam
 > | **SSD, NVMe, SD/eMMC, USB flash** | The flash translation layer remaps writes; old cells survive ([Wei et al., FAST'11](https://www.usenix.org/legacy/event/fast11/tech/full_papers/Wei.pdf)) | `nvme sanitize`, `hdparm --security-erase`, `blkdiscard -s`, or encrypt-then-destroy-key |
 > | **btrfs, ZFS, bcachefs, f2fs, nilfs2** | Copy-on-write: writes go to new blocks, old ones are freed, not erased (see the [loop-mount test](tests/test_cow_loop.py)) | Device-level methods; delete snapshots |
 > | **Snapshots, backups, journals, swap, caches** | Other copies exist outside the file | Handle each copy; full-disk encryption + key destruction |
+> | **overlayfs, aufs** | A write to a lower-layer file is copied up; the original stays in the lower layer | Shred inside the image/volume the layer comes from |
+> | **NFS, CIFS, FUSE, 9p, virtiofs and other network/remote filesystems** | The remote side decides what happens to old bytes | Ask the storage owner |
 > | **Storage guttman cannot identify** | Unknown means unsafe | `guttman advise` |
 > | **Anything needing a compliance attestation** | Guttman is best-effort and uncertified | A sanitization process per [NIST SP 800-88 Rev. 2](https://csrc.nist.gov/pubs/sp/800/88/r2/final) |
 >
-> Guttman **exits with code 2** on the first four unless you pass `--force-unsafe`.
+> Guttman **exits with code 2** on every row except snapshots/backups/journals and attestation (it cannot see those) unless you pass `--force-unsafe`. tmpfs/ramfs only warn (the data is in RAM, but swap can hold copies).
 
 ## Install
 
@@ -32,7 +34,7 @@ pip install git+https://github.com/DakodaStemen/erado.git   # gives you the `gut
 pip install -e ".[test]"
 ```
 
-Python 3.10+, Linux. No runtime dependencies. (Not yet on PyPI; a Trusted Publishing workflow is prepared in `.github/workflows/publish.yml`.)
+Python 3.11+, Linux. No runtime dependencies. (Not yet on PyPI; a Trusted Publishing workflow is prepared in `.github/workflows/publish.yml`.)
 
 ## Usage
 
@@ -67,7 +69,7 @@ $ echo $?
 | `--force-unsafe` | proceed on SSD/NVMe/CoW/unidentified storage |
 | `--strict` | any warning is a failure: exit 2, nothing shredded for that target (wins over `--force-unsafe`) |
 | `--report FILE` | JSON report (`-` = stdout) |
-| `--io {buffered,sync,direct}` | `sync` = `O_SYNC` (default); `direct` = `O_DIRECT`+`O_SYNC` for aligned I/O, falls back with a note |
+| `--io {buffered,sync,direct}` | `sync` = `O_SYNC` (default); `direct` = `O_DIRECT`+`O_SYNC` for aligned I/O, falls back with a note. The `O_DIRECT` descriptor is opened via `/proc/self/fd` from the already-validated descriptor and checked to be the same device+inode and a regular file; otherwise nothing is written |
 | `--no-scrub-names` | keep the original name at unlink time |
 | `-q` | silence warnings and notes (never refusals) |
 | `-r` | recurse into directories |
@@ -128,7 +130,7 @@ SATA gets `hdparm --user-master u --security-erase`; LUKS volumes get `cryptsetu
 
 ## Read-back check
 
-With `--readback`, after each pass the file is `fsync`ed, its page cache is dropped (`posix_fadvise(DONTNEED)`), and it is read back and compared to a BLAKE2b digest computed while writing (works for random passes without storing them). A mismatch keeps the file and exits 1.
+With `--readback`, after each pass the file is `fsync`ed, its page cache is dropped (`posix_fadvise(DONTNEED)`, a hint some filesystems ignore), and it is read back and compared to a BLAKE2b digest computed while writing (works for random passes without storing them). A mismatch keeps the file and exits 1.
 
 > [!WARNING]
 > The read-back check confirms what the OS/device **returns for that logical address**. It catches I/O errors and silent corruption. It does **not** prove physical erasure: a remapping layer (flash, CoW) can answer correctly while old copies remain.
@@ -140,12 +142,14 @@ With `--readback`, after each pass the file is `fsync`ed, its page cache is drop
 ## Behaviour notes
 
 - **Symlinks** are removed, never followed.
+- **Only regular files** are overwritten. Device nodes, FIFOs and sockets are refused with an error (never opened for writing). The path is re-checked against the opened file (device + inode) before writing and again before unlink; if it was swapped meanwhile, nothing is written or unlinked.
 - **Hard links:** all names see the overwritten data; warns (fails under `--strict`).
 - **Sparse files:** only allocated extents are overwritten, via `SEEK_DATA`/`SEEK_HOLE`.
 - **File names** are renamed to random names (3 rounds) before unlink. Old names can persist in journals.
 - **Read-only files** are made owner-writable, then shredded.
 - **Interrupted shreds** leave indeterminate content; do not treat as deleted.
-- **Recursive mode** checks the storage of the top-level path only.
+- **Recursive mode** checks the storage of the top-level path only. It does not scan directories on other filesystems (pruned before descent, counted as failures) and refuses any file whose device differs from the top-level path's (checked before opening and on the opened descriptor). The walk is path-based: it skips a directory whose real location moved outside the tree, which narrows but does not eliminate a race with a hostile local process that can rename directories under you.
+- **Failure keeps the file.** After any error the file is not unlinked and its original permissions are restored (under its current name if the name was already scrubbed); its content may be partly overwritten.
 
 Details and limits: [THREAT_MODEL.md](THREAT_MODEL.md) (adversary tiers, media matrix).
 
@@ -175,9 +179,8 @@ Environment: AMD Ryzen 7 5800H, Linux 7.0 x86_64, Python 3.14.7, ext4 on LVM ove
 ## Development
 
 ```bash
-pip install -e ".[test]" ruff
-ruff check .
-python -m pytest -rs        # loop-mount btrfs/ext4 tests need root or passwordless sudo, else they skip
+make setup   # .venv with the package, pytest, ruff, build, twine (needs uv)
+make ci      # ruff check + pytest + build; loop-mount btrfs/ext4 tests need root or passwordless sudo, else they skip
 ```
 
 ```text
@@ -190,7 +193,7 @@ guttman/
 └── progress.py   progress bar
 ```
 
-See also [SECURITY.md](SECURITY.md) and [CHANGELOG.md](CHANGELOG.md).
+See also [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md) and [docs/adr](docs/adr/README.md).
 
 ## License
 
