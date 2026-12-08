@@ -63,9 +63,12 @@ while the old copy remains. The JSON report says so in its `note` field.
 - Sparse files: only allocated extents are overwritten; holes hold no data.
   If the filesystem cannot report extents, the whole file is written.
 - `O_DIRECT` is used for aligned I/O only and falls back to `O_SYNC` (with a note)
-  where unsupported; it does not change the device-level limits above.
+  where unsupported; it does not change the device-level limits above. The
+  `O_DIRECT` descriptor is reopened from the validated one (`/proc/self/fd`) and
+  checked for the same device+inode.
 - Recursive mode checks the storage of the top-level target only. It does not
-  descend into other filesystems (reported as failures). The walk is path-based,
+  scan other filesystems (pruned before descent) and refuses files on another
+  device before any write (reported as failures). The walk is path-based,
   so a local attacker who can rename directories during the run can still race
   it; the tool narrows that window (device+inode checks per file, real-path check
   per directory) but does not close it.

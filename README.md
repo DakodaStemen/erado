@@ -69,7 +69,7 @@ $ echo $?
 | `--force-unsafe` | proceed on SSD/NVMe/CoW/unidentified storage |
 | `--strict` | any warning is a failure: exit 2, nothing shredded for that target (wins over `--force-unsafe`) |
 | `--report FILE` | JSON report (`-` = stdout) |
-| `--io {buffered,sync,direct}` | `sync` = `O_SYNC` (default); `direct` = `O_DIRECT`+`O_SYNC` for aligned I/O, falls back with a note |
+| `--io {buffered,sync,direct}` | `sync` = `O_SYNC` (default); `direct` = `O_DIRECT`+`O_SYNC` for aligned I/O, falls back with a note. The `O_DIRECT` descriptor is opened via `/proc/self/fd` from the already-validated descriptor and checked to be the same device+inode and a regular file; otherwise nothing is written |
 | `--no-scrub-names` | keep the original name at unlink time |
 | `-q` | silence warnings and notes (never refusals) |
 | `-r` | recurse into directories |
@@ -148,8 +148,8 @@ With `--readback`, after each pass the file is `fsync`ed, its page cache is drop
 - **File names** are renamed to random names (3 rounds) before unlink. Old names can persist in journals.
 - **Read-only files** are made owner-writable, then shredded.
 - **Interrupted shreds** leave indeterminate content; do not treat as deleted.
-- **Recursive mode** checks the storage of the top-level path only, and does not descend into other filesystems (counted as failures). The walk is path-based: it skips a directory whose real location moved outside the tree, which narrows but does not eliminate a race with a hostile local process that can rename directories under you.
-- **Failure keeps the file.** After any error the file is not unlinked and its original permissions are restored; its content may be partly overwritten.
+- **Recursive mode** checks the storage of the top-level path only. It does not scan directories on other filesystems (pruned before descent, counted as failures) and refuses any file whose device differs from the top-level path's (checked before opening and on the opened descriptor). The walk is path-based: it skips a directory whose real location moved outside the tree, which narrows but does not eliminate a race with a hostile local process that can rename directories under you.
+- **Failure keeps the file.** After any error the file is not unlinked and its original permissions are restored (under its current name if the name was already scrubbed); its content may be partly overwritten.
 
 Details and limits: [THREAT_MODEL.md](THREAT_MODEL.md) (adversary tiers, media matrix).
 

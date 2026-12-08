@@ -11,6 +11,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 - 2026-12-07: A failed rename during name scrubbing no longer leaves the file behind under an intermediate random name; the entry is unlinked under its current name.
 - 2026-12-07: A directory that cannot be removed (not empty) is no longer renamed first. The directory fsync now also follows the final unlink.
 - 2026-12-07: Recursive mode no longer descends into other filesystems and skips directories whose real path left the tree.
+- 2026-12-07: `--io direct` no longer reopens by pathname (validated via `/proc/self/fd`); recursive mode prunes foreign filesystems before descent and checks each file's device; empty-file shortcut decided on `fstat`; permission restore follows the scrubbed name.
 - 2026-12-07: Failure after chmod of a read-only file restores its original permissions.
 - 2026-12-07: overlayfs/aufs and network/FUSE filesystems (now also 9p, virtiofs, vboxsf, lustre, afs) are blocking findings (exit 2 unless `--force-unsafe`). tmpfs/ramfs get their own `volatile` warning.
 - 2026-12-07: mountinfo octal escapes (tab, backslash, any `\NNN`) are decoded, not just `\040`.
