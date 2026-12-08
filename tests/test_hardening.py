@@ -2,6 +2,7 @@
 import errno
 import os
 import stat
+import types
 
 import pytest
 
@@ -19,10 +20,183 @@ def test_fifo_is_refused_not_opened(tmp_path):
     assert stat.S_ISFIFO(os.lstat(fifo).st_mode)  # still there
 
 
-def test_dev_null_is_refused():
+def test_character_device_is_refused_without_open(monkeypatch):
+    """ER11-05: synthetic device stat; no real device is ever touched."""
+    fake = "/nonexistent/synthetic-chardev"
+    real_lstat = os.lstat
+
+    def fake_lstat(p, *a, **k):
+        if os.fspath(p) == fake:
+            return os.stat_result((stat.S_IFCHR | 0o666, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+        return real_lstat(p, *a, **k)
+
+    def no_open(*a, **k):
+        pytest.fail("open() attempted on a device node")
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    monkeypatch.setattr(os, "open", no_open)
     with pytest.raises(OSError, match="not a regular file"):
-        Shredder().shred("/dev/null", dod_passes())
-    assert os.path.exists("/dev/null")
+        Shredder().shred(fake, dod_passes())
+
+
+def test_direct_io_never_reopens_by_pathname(tmp_path, monkeypatch):
+    """ER11-01: the O_DIRECT fd comes from /proc/self/fd/N, not from the path."""
+    f = tmp_path / "f"
+    f.write_bytes(b"x" * 8192)
+    opened = []
+    real_open = os.open
+
+    def spy(p, *a, **k):
+        opened.append(os.fspath(p))
+        return real_open(p, *a, **k)
+
+    monkeypatch.setattr(os, "open", spy)
+    Shredder(io_mode="direct").shred(str(f), dod_passes())
+    assert opened.count(str(f)) == 1
+    assert all(p == str(f) or p.startswith("/proc/self/fd/") or os.path.isdir(p) for p in opened)
+
+
+def test_direct_io_fd_for_other_inode_is_refused(tmp_path, monkeypatch):
+    """ER11-01: if the second descriptor is not the validated file, nothing is written."""
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"precious" * 1024)
+    decoy = tmp_path / "decoy"
+    decoy.write_bytes(b"other" * 1024)
+    real_open = os.open
+
+    def swapped(p, flags, *a, **k):
+        if os.fspath(p).startswith("/proc/self/fd/"):
+            return real_open(decoy, flags & ~getattr(os, "O_DIRECT", 0), *a, **k)
+        return real_open(p, flags, *a, **k)
+
+    monkeypatch.setattr(os, "open", swapped)
+    with pytest.raises(OSError, match="not the validated file"):
+        Shredder(io_mode="direct").shred(str(victim), dod_passes())
+    assert victim.read_bytes() == b"precious" * 1024
+    assert decoy.read_bytes() == b"other" * 1024
+
+
+def test_walk_does_not_scan_foreign_directory(tmp_path, monkeypatch):
+    """ER11-02: a foreign directory is pruned before descent; nothing in it is scanned."""
+    d = tmp_path / "tree"
+    (d / "mnt").mkdir(parents=True)
+    foreign = d / "mnt" / "foreign.txt"
+    foreign.write_bytes(b"other filesystem")
+    root_dev = os.lstat(d).st_dev
+    real_lstat, real_scandir = os.lstat, os.scandir
+    scanned = []
+
+    def fake_lstat(p, *a, **k):
+        st = real_lstat(p, *a, **k)
+        if os.fspath(p).endswith("mnt"):
+            return os.stat_result((st.st_mode, st.st_ino, root_dev + 1, *tuple(st)[3:]))
+        return st
+
+    def spy_scandir(p="."):
+        scanned.append(os.fspath(p))
+        return real_scandir(p)
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    monkeypatch.setattr(os, "scandir", spy_scandir)
+    assert Shredder().shred_directory(str(d), dod_passes()) >= 1
+    assert not any(p.endswith("mnt") for p in scanned)
+    assert foreign.read_bytes() == b"other filesystem"
+
+
+def test_file_on_other_device_is_never_written(tmp_path, monkeypatch):
+    """ER11-02: a bind-mounted file (foreign st_dev) in a same-device dir is not opened."""
+    d = tmp_path / "tree"
+    d.mkdir()
+    f = d / "bindmounted"
+    f.write_bytes(b"other filesystem")
+    root_dev = os.lstat(d).st_dev
+    real_lstat, real_open = os.lstat, os.open
+
+    def fake_lstat(p, *a, **k):
+        st = real_lstat(p, *a, **k)
+        if os.fspath(p) == str(f):
+            fields = {n: getattr(st, n) for n in dir(st) if n.startswith("st_")}
+            fields["st_dev"] = root_dev + 1
+            return types.SimpleNamespace(**fields)  # keeps st_blocks etc.
+        return st
+
+    def guard(p, *a, **k):
+        if os.fspath(p) == str(f):
+            pytest.fail("foreign-device file was opened")
+        return real_open(p, *a, **k)
+
+    monkeypatch.setattr(os, "lstat", fake_lstat)
+    monkeypatch.setattr(os, "open", guard)
+    assert Shredder().shred_directory(str(d), dod_passes()) >= 1
+    assert f.read_bytes() == b"other filesystem"
+
+
+def test_fstat_device_mismatch_blocks_write(tmp_path, monkeypatch):
+    """ER11-02: lstat said same device, the opened fd says otherwise (race): no write."""
+    f = tmp_path / "f"
+    f.write_bytes(b"x" * 100)
+    ino, dev = os.lstat(f).st_ino, os.lstat(f).st_dev
+    real_fstat = os.fstat
+
+    def fake_fstat(fd):
+        st = real_fstat(fd)
+        if st.st_ino == ino:
+            return os.stat_result((st.st_mode, st.st_ino, dev + 1, *tuple(st)[3:]))
+        return st
+
+    monkeypatch.setattr(os, "fstat", fake_fstat)
+    monkeypatch.setattr(os, "pwrite", lambda *a: pytest.fail("write attempted"))
+    with pytest.raises(OSError, match="different filesystem|changed while opening"):
+        Shredder().shred(str(f), dod_passes(), dev=dev)
+    assert f.read_bytes() == b"x" * 100
+
+
+def test_empty_at_lstat_but_data_at_open_is_overwritten(tmp_path, monkeypatch):
+    """ER11-03: size is decided on the opened fd, not the earlier lstat."""
+    f = tmp_path / "grows"
+    f.write_bytes(b"")
+    real_open = Shredder._open
+
+    def grow_then_open(self, path, rec):
+        with open(path, "wb") as fh:  # same inode gains data after the lstat
+            fh.write(b"secret" * 100)
+        return real_open(self, path, rec)
+
+    writes = []
+    real_pwrite = os.pwrite
+    monkeypatch.setattr(os, "pwrite", lambda fd, b, off: (writes.append(len(b)), real_pwrite(fd, b, off))[1])
+    monkeypatch.setattr(Shredder, "_open", grow_then_open)
+    sh = Shredder()
+    sh.shred(str(f), dod_passes())
+    assert sum(writes) >= 600 * len(dod_passes())
+    assert sh.records[0]["size"] == 600 and sh.records[0]["bytes_written"] > 0
+    assert not f.exists()
+
+
+def test_truly_empty_file_is_removed_without_writes(tmp_path, monkeypatch):
+    f = tmp_path / "empty"
+    f.write_bytes(b"")
+    monkeypatch.setattr(os, "pwrite", lambda *a: pytest.fail("write attempted"))
+    sh = Shredder()
+    sh.shred(str(f), dod_passes())
+    assert not f.exists() and sh.records[0]["status"] == "shredded"
+
+
+def test_permission_restored_on_scrubbed_name_when_unlink_fails(tmp_path, monkeypatch):
+    """ER11-04: unlink fails after the name was scrubbed; mode returns on the current name."""
+    f = tmp_path / "ro-secret"
+    f.write_bytes(b"s" * 100)
+    os.chmod(f, 0o400)
+
+    def boom(p):
+        raise OSError(errno.EIO, "injected")
+
+    monkeypatch.setattr(os, "unlink", boom)
+    with pytest.raises(OSError, match="renamed to"):
+        Shredder().shred(str(f), dod_passes())
+    (left,) = os.listdir(tmp_path)
+    assert left != "ro-secret"
+    assert stat.S_IMODE(os.lstat(tmp_path / left).st_mode) == 0o400
 
 
 def test_file_swapped_after_lstat_is_not_written(tmp_path, monkeypatch):

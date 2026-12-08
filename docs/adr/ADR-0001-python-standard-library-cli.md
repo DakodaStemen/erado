@@ -14,7 +14,7 @@ The tool overwrites files in place on Linux. It runs on machines where installin
 
 - Write it in Python 3.11+ using only the standard library at runtime (`pyproject.toml` lists no runtime dependencies).
 - Package with setuptools; the console script is `guttman` (`guttman.cli:main`).
-- Detect storage type and filesystem first (`guttman/detect.py`) and refuse with exit code 2 where overwriting cannot work, unless `--force-unsafe` is given.
+- Detect storage type and filesystem first (`guttman/detect.py`) and refuse with exit code 2 on SSD/NVMe/flash, copy-on-write filesystems, overlayfs/aufs, network/FUSE filesystems and storage it cannot identify, unless `--force-unsafe` is given. tmpfs/ramfs and journaling only warn; `--strict` turns warnings into failures.
 - Test with pytest, including a btrfs loop-mount test for copy-on-write behavior; lint with ruff; publish through PyPI Trusted Publishing (no stored token).
 
 ## Alternatives considered
