@@ -11,7 +11,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ### Changed
 
-- 2026-11-03: CI and publish workflows get `concurrency`, job timeouts and no persisted checkout credentials. Dependabot is now weekly (pip) and monthly (Actions), grouped, one open PR each, 7-day cooldown.
+- 2026-11-03: The CI workflow gets `concurrency`, job timeouts and no persisted checkout credentials; the publish workflow gets job timeouts only. Dependabot is now weekly (pip) and monthly (Actions), grouped, one open PR each, 7-day cooldown.
 
 ## [0.3.0] - Unreleased
 
