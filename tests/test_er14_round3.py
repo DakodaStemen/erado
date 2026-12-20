@@ -137,6 +137,59 @@ def test_strict_preflight_error_refuses_before_any_mutation(tmp_path, hdd, capsy
     assert (tree / "locked" / "b").read_bytes() == b"keep-b"
 
 
+def _sha_tree(root):
+    import hashlib
+    return {str(q.relative_to(root)): hashlib.sha256(q.read_bytes()).hexdigest()
+            for q in sorted(root.rglob("*")) if q.is_file()}
+
+
+def test_strict_unreadable_regular_file_refuses_before_any_mutation(tmp_path, monkeypatch, hdd, capsys):
+    """ER14-04: a file we can neither reopen read-write nor chmod is found by preflight."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "a").write_bytes(b"keep-a")
+    (tree / "z-locked").write_bytes(b"keep-z")
+    before = _sha_tree(tree)
+    real_open = os.open
+
+    def deny(p, flags=0, *a, **k):
+        p = os.fspath(p)
+        if p.startswith("/proc/self/fd/") and flags & os.O_ACCMODE == os.O_RDWR \
+                and os.readlink(p).endswith("z-locked"):
+            raise PermissionError(errno.EACCES, "injected")
+        return real_open(p, flags, *a, **k)
+
+    monkeypatch.setattr(os, "open", deny)
+    monkeypatch.setattr(os, "geteuid", lambda: os.stat(tree / "z-locked").st_uid + 1)  # not owner, not root
+    assert cli.main(["--strict", "-q", "-r", str(tree)]) == cli.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "scan incomplete" in err and "z-locked" in err
+    assert _sha_tree(tree) == before
+
+
+def test_strict_regular_file_on_other_mount_refuses_before_any_mutation(tmp_path, monkeypatch, hdd, capsys):
+    """ER14-04: a regular file (not a directory) on a different mount id (faked)."""
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "a").write_bytes(b"keep-a")
+    (tree / "foreign").write_bytes(b"keep-f")
+    (tree / "z").write_bytes(b"keep-z")
+    before = _sha_tree(tree)
+    real_mount_id = shredder.mount_id
+
+    def fake(fd, name=None):
+        mid = real_mount_id(fd, name)
+        return mid + 1 if name == "foreign" else mid
+
+    monkeypatch.setattr(shredder, "mount_id", fake)
+    if real_mount_id(os.open(tree, os.O_RDONLY)) is None:
+        pytest.skip("mount id unavailable")
+    assert cli.main(["--strict", "-q", "-r", str(tree)]) == cli.EXIT_REFUSED
+    err = capsys.readouterr().err
+    assert "scan incomplete" in err and "foreign" in err and "different mount" in err
+    assert _sha_tree(tree) == before
+
+
 def test_strict_preflight_oserror_from_engine_refuses(tmp_path, monkeypatch, hdd):
     f = tmp_path / "f"
     f.write_bytes(b"keep")
