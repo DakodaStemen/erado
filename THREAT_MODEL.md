@@ -72,10 +72,15 @@ while the old copy remains. The JSON report says so in its `note` field.
   descriptor), so an ancestor swapped mid-run cannot redirect an operation. Any
   mount boundary, same-device bind mounts included, is refused by mount id
   (reported as failures) unless `--cross-mounts` is given. Remaining race: no
-  kernel call unlinks "only if this inode", so a local attacker with write
-  access to a directory can swap an entry in the instant between the final
-  device+inode re-check and the unlink; the swapped-in entry can be removed,
-  but never written or followed.
+  kernel call renames, unlinks or rmdirs "only if this inode", so a local
+  attacker with write access to a directory can swap an entry in the instant
+  between the final device+inode re-check and the rename, the unlink or the
+  rmdir; the swapped-in entry can be renamed or removed, but never written or
+  followed (scrub renames use renameat2 RENAME_NOREPLACE and never replace an
+  existing entry). Do not run erado in directories that untrusted processes can
+  write to. The named target is pinned once (O_PATH|O_NOFOLLOW) and storage
+  policy, preflight and mutation all run on that pin; file I/O is opened only
+  through /proc/self/fd of an O_PATH pin, never by directory-entry name.
 - Only regular files are overwritten; device nodes, FIFOs and sockets are refused.
 - Reflinked/deduplicated extents (shared by another file on xfs or ext4) and
   filesystem snapshots are not detected; overwriting in place may leave the other
