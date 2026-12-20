@@ -12,10 +12,10 @@ def test_name_scrub_renames_before_unlink(tmp_path, monkeypatch):
     f.write_bytes(b"x" * 100)
     seen = []
     real = os.rename
-    monkeypatch.setattr(os, "rename", lambda a, b: (seen.append((a, b)), real(a, b))[1])
+    monkeypatch.setattr(os, "rename", lambda a, b, **kw: (seen.append((a, b)), real(a, b, **kw))[1])
     Shredder().shred(str(f), dod_passes())
     assert len(seen) == 3
-    assert seen[0][0] == str(f)
+    assert seen[0][0] == "very-secret-name.txt"  # relative to the directory fd, never a full path
     assert all("very-secret-name" not in b for _, b in seen)
     assert os.listdir(tmp_path) == []
 
@@ -23,7 +23,7 @@ def test_name_scrub_renames_before_unlink(tmp_path, monkeypatch):
 def test_name_scrub_disabled(tmp_path, monkeypatch):
     f = tmp_path / "n"
     f.write_bytes(b"x")
-    monkeypatch.setattr(os, "rename", lambda *a: pytest.fail("renamed"))
+    monkeypatch.setattr(os, "rename", lambda *a, **k: pytest.fail("renamed"))
     Shredder(scrub_names=False).shred(str(f), dod_passes())
     assert not f.exists()
 

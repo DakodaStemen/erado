@@ -3,13 +3,14 @@ import argparse
 import datetime
 import json
 import os
+import stat
 import sys
 
 from erado import __version__
 from erado.detect import analyze_path, blocking
 from erado.patterns import LEGACY_METHODS, METHODS, random_passes
 from erado.progress import Progress
-from erado.shredder import IO_MODES, Shredder
+from erado.shredder import IO_MODES, Shredder, StrictRefusal
 
 EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_INTERRUPTED = 0, 1, 2, 130
 
@@ -60,8 +61,13 @@ def build_parser():
                    help="shred even on SSD/NVMe, copy-on-write or unidentified storage "
                         "(overwrite is NOT reliable there)")
     p.add_argument("--strict", action="store_true",
-                   help="treat any warning as failure: nothing is shredded for a target "
-                        "with a warning, and the exit code is 2 (wins over --force-unsafe)")
+                   help="treat any warning as failure: every warning-level condition "
+                        "(storage findings, multi-link files) is looked for BEFORE anything "
+                        "is modified; a target with one is not shredded and the exit code is 2 "
+                        "(wins over --force-unsafe)")
+    p.add_argument("--cross-mounts", action="store_true",
+                   help="with -r, also descend into other mounts (default: any mount "
+                        "boundary, bind mounts on the same device included, is refused)")
     p.add_argument("--report", metavar="FILE",
                    help="write a JSON report of what was done ('-' for stdout)")
     p.add_argument("--io", choices=IO_MODES, default="sync",
@@ -112,6 +118,7 @@ def main(argv=None) -> int:
         verbose=args.verbose, verify=args.readback, dry_run=args.dry_run,
         progress=Progress() if show and not args.dry_run else None,
         scrub_names=not args.no_scrub_names, io_mode=args.io,
+        strict=args.strict, cross_mounts=args.cross_mounts,
     )
     errors = refused = 0
     results = []
@@ -124,6 +131,25 @@ def main(argv=None) -> int:
             if not os.path.exists(target) and not os.path.islink(target):
                 print(f"erado: {target}: no such file or directory", file=sys.stderr)
                 res["error"] = "no such file or directory"
+                errors += 1
+                continue
+
+            # A trailing slash must never turn a symlink into the directory it
+            # points at, nor a file into something shreddable.
+            stripped = target.rstrip("/") or "/"
+            try:
+                lst = os.lstat(stripped)
+            except OSError as exc:
+                print(f"erado: {target}: {exc.strerror}", file=sys.stderr)
+                res["error"] = exc.strerror
+                errors += 1
+                continue
+            is_dir = stat.S_ISDIR(lst.st_mode)
+            if stripped != target and not is_dir:
+                why = ("is a symlink; refusing to follow it through a trailing slash"
+                       if stat.S_ISLNK(lst.st_mode) else "is not a directory")
+                print(f"erado: {target}: {why}", file=sys.stderr)
+                res["error"] = why
                 errors += 1
                 continue
 
@@ -148,6 +174,20 @@ def main(argv=None) -> int:
                 for f in warns:
                     print(f"erado: --strict: {target}: {f.message}", file=sys.stderr)
                 continue
+            if args.strict:
+                # Everything the engine would warn about, found before any
+                # mutation (a recursive run would otherwise shred the files
+                # before the one with a warning).
+                try:
+                    pre = shredder.preflight(target, recursive=args.recursive and is_dir)
+                except OSError:
+                    pre = []  # the real run reports the error
+                if pre:
+                    res["status"] = "refused"
+                    refused += 1
+                    for msg in pre:
+                        print(f"erado: --strict: {msg}", file=sys.stderr)
+                    continue
             if not args.quiet:
                 for f in findings:
                     if f.level == "warn":
@@ -158,7 +198,7 @@ def main(argv=None) -> int:
 
             first = len(shredder.records)
             try:
-                if os.path.isdir(target) and not os.path.islink(target):
+                if is_dir:
                     if not args.recursive:
                         print(f"erado: {target}: is a directory (use -r)", file=sys.stderr)
                         res["error"] = "is a directory (use -r)"
@@ -174,6 +214,10 @@ def main(argv=None) -> int:
                         print(f"shredding: {target}")
                     shredder.shred(target, passes)
                     res["status"] = shredder.records[-1]["status"]
+            except StrictRefusal as exc:
+                res["status"] = "refused"
+                refused += 1
+                print(f"erado: {target}: {exc}", file=sys.stderr)
             except KeyboardInterrupt:
                 res["status"] = "interrupted"
                 print(
@@ -200,6 +244,7 @@ def main(argv=None) -> int:
                 "passes": len(passes),
                 "options": {"dry_run": args.dry_run, "readback_check": args.readback,
                             "io": args.io, "scrub_names": not args.no_scrub_names,
+                            "cross_mounts": args.cross_mounts,
                             "force_unsafe": args.force_unsafe, "strict": args.strict},
                 "results": results,
                 "summary": {"targets": len(results), "refused": refused, "errors": errors,
@@ -214,7 +259,7 @@ def main(argv=None) -> int:
 
     if rc is not None:
         return rc
-    if args.strict and shredder.warnings:
+    if args.strict and (shredder.warnings or shredder.strict_refusals):
         print("erado: --strict: warnings were raised during shredding", file=sys.stderr)
         return EXIT_REFUSED
     if refused:

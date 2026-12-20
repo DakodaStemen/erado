@@ -20,23 +20,26 @@ def test_fifo_is_refused_not_opened(tmp_path):
     assert stat.S_ISFIFO(os.lstat(fifo).st_mode)  # still there
 
 
-def test_character_device_is_refused_without_open(monkeypatch):
+def test_character_device_is_refused_without_open(tmp_path, monkeypatch):
     """ER11-05: synthetic device stat; no real device is ever touched."""
-    fake = "/nonexistent/synthetic-chardev"
-    real_lstat = os.lstat
+    fake = tmp_path / "synthetic-chardev"
+    fake.write_bytes(b"stand-in")
+    real_stat, real_open = os.stat, os.open
 
-    def fake_lstat(p, *a, **k):
-        if os.fspath(p) == fake:
+    def fake_stat(p, *a, **k):
+        if os.fspath(p) == "synthetic-chardev":
             return os.stat_result((stat.S_IFCHR | 0o666, 1, 1, 1, 0, 0, 0, 0, 0, 0))
-        return real_lstat(p, *a, **k)
+        return real_stat(p, *a, **k)
 
-    def no_open(*a, **k):
-        pytest.fail("open() attempted on a device node")
+    def no_open(p, *a, **k):
+        if os.fspath(p) == "synthetic-chardev":
+            pytest.fail("open() attempted on a device node")
+        return real_open(p, *a, **k)
 
-    monkeypatch.setattr(os, "lstat", fake_lstat)
+    monkeypatch.setattr(os, "stat", fake_stat)
     monkeypatch.setattr(os, "open", no_open)
     with pytest.raises(OSError, match="not a regular file"):
-        Shredder().shred(fake, dod_passes())
+        Shredder().shred(str(fake), dod_passes())
 
 
 def test_direct_io_never_reopens_by_pathname(tmp_path, monkeypatch):
@@ -52,8 +55,8 @@ def test_direct_io_never_reopens_by_pathname(tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, "open", spy)
     Shredder(io_mode="direct").shred(str(f), dod_passes())
-    assert opened.count(str(f)) == 1
-    assert all(p == str(f) or p.startswith("/proc/self/fd/") or os.path.isdir(p) for p in opened)
+    assert str(f) not in opened  # no full-path open of the file at all (ER14-01)
+    assert all(p in ("f", str(tmp_path)) or p.startswith("/proc/self/fd/") for p in opened)
 
 
 def test_direct_io_fd_for_other_inode_is_refused(tmp_path, monkeypatch):
@@ -83,23 +86,24 @@ def test_walk_does_not_scan_foreign_directory(tmp_path, monkeypatch):
     foreign = d / "mnt" / "foreign.txt"
     foreign.write_bytes(b"other filesystem")
     root_dev = os.lstat(d).st_dev
-    real_lstat, real_scandir = os.lstat, os.scandir
+    real_stat, real_listdir = os.stat, os.listdir
+    mnt_ino = os.lstat(d / "mnt").st_ino
     scanned = []
 
-    def fake_lstat(p, *a, **k):
-        st = real_lstat(p, *a, **k)
-        if os.fspath(p).endswith("mnt"):
+    def fake_stat(p, *a, **k):
+        st = real_stat(p, *a, **k)
+        if os.fspath(p) == "mnt":
             return os.stat_result((st.st_mode, st.st_ino, root_dev + 1, *tuple(st)[3:]))
         return st
 
-    def spy_scandir(p="."):
-        scanned.append(os.fspath(p))
-        return real_scandir(p)
+    def spy_listdir(p="."):
+        scanned.append(os.fstat(p).st_ino if isinstance(p, int) else p)
+        return real_listdir(p)
 
-    monkeypatch.setattr(os, "lstat", fake_lstat)
-    monkeypatch.setattr(os, "scandir", spy_scandir)
+    monkeypatch.setattr(os, "stat", fake_stat)
+    monkeypatch.setattr(os, "listdir", spy_listdir)
     assert Shredder().shred_directory(str(d), dod_passes()) >= 1
-    assert not any(p.endswith("mnt") for p in scanned)
+    assert mnt_ino not in scanned
     assert foreign.read_bytes() == b"other filesystem"
 
 
@@ -110,22 +114,22 @@ def test_file_on_other_device_is_never_written(tmp_path, monkeypatch):
     f = d / "bindmounted"
     f.write_bytes(b"other filesystem")
     root_dev = os.lstat(d).st_dev
-    real_lstat, real_open = os.lstat, os.open
+    real_stat, real_open = os.stat, os.open
 
-    def fake_lstat(p, *a, **k):
-        st = real_lstat(p, *a, **k)
-        if os.fspath(p) == str(f):
+    def fake_stat(p, *a, **k):
+        st = real_stat(p, *a, **k)
+        if os.fspath(p) == "bindmounted":
             fields = {n: getattr(st, n) for n in dir(st) if n.startswith("st_")}
             fields["st_dev"] = root_dev + 1
             return types.SimpleNamespace(**fields)  # keeps st_blocks etc.
         return st
 
     def guard(p, *a, **k):
-        if os.fspath(p) == str(f):
+        if os.fspath(p) == "bindmounted":
             pytest.fail("foreign-device file was opened")
         return real_open(p, *a, **k)
 
-    monkeypatch.setattr(os, "lstat", fake_lstat)
+    monkeypatch.setattr(os, "stat", fake_stat)
     monkeypatch.setattr(os, "open", guard)
     assert Shredder().shred_directory(str(d), dod_passes()) >= 1
     assert f.read_bytes() == b"other filesystem"
@@ -157,10 +161,11 @@ def test_empty_at_lstat_but_data_at_open_is_overwritten(tmp_path, monkeypatch):
     f.write_bytes(b"")
     real_open = Shredder._open
 
-    def grow_then_open(self, path, rec):
-        with open(path, "wb") as fh:  # same inode gains data after the lstat
-            fh.write(b"secret" * 100)
-        return real_open(self, path, rec)
+    def grow_then_open(self, name, rec, dir_fd=None, display=None):
+        wfd = os.open(name, os.O_WRONLY | os.O_TRUNC, dir_fd=dir_fd)  # same inode gains data after the stat
+        os.write(wfd, b"secret" * 100)
+        os.close(wfd)
+        return real_open(self, name, rec, dir_fd, display)
 
     writes = []
     real_pwrite = os.pwrite
@@ -188,7 +193,7 @@ def test_permission_restored_on_scrubbed_name_when_unlink_fails(tmp_path, monkey
     f.write_bytes(b"s" * 100)
     os.chmod(f, 0o400)
 
-    def boom(p):
+    def boom(p, **kw):
         raise OSError(errno.EIO, "injected")
 
     monkeypatch.setattr(os, "unlink", boom)
@@ -206,10 +211,10 @@ def test_file_swapped_after_lstat_is_not_written(tmp_path, monkeypatch):
     other.write_bytes(b"precious")
     real_open = Shredder._open
 
-    def swap_then_open(self, path, rec):
-        os.unlink(path)
-        os.rename(other, path)  # a different inode now has the name
-        return real_open(self, path, rec)
+    def swap_then_open(self, name, rec, dir_fd=None, display=None):
+        os.unlink(name, dir_fd=dir_fd)
+        os.rename(other, name, dst_dir_fd=dir_fd)  # a different inode now has the name
+        return real_open(self, name, rec, dir_fd, display)
 
     monkeypatch.setattr(Shredder, "_open", swap_then_open)
     with pytest.raises(OSError, match="changed while opening"):
@@ -224,8 +229,12 @@ def test_file_replaced_before_unlink_is_left_alone(tmp_path):
     st = os.lstat(f)
     os.rename(f, tmp_path / "old")  # keep the old inode alive so its number is not reused
     f.write_bytes(b"new owner")
-    with pytest.raises(OSError, match="replaced after shredding"):
-        sh._remove_checked(str(f), {}, st)
+    dfd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(OSError, match="replaced after shredding"):
+            sh._remove_at(dfd, "f", st, {})
+    finally:
+        os.close(dfd)
     assert f.read_bytes() == b"new owner"
 
 
@@ -248,11 +257,11 @@ def test_scrub_rename_failure_still_unlinks_current_name(tmp_path, monkeypatch):
     real = os.rename
     calls = []
 
-    def flaky(a, b):
+    def flaky(a, b, **kw):
         calls.append(a)
         if len(calls) == 2:
             raise OSError(errno.EIO, "injected")
-        return real(a, b)
+        return real(a, b, **kw)
 
     monkeypatch.setattr(os, "rename", flaky)
     sh = Shredder()
@@ -267,15 +276,15 @@ def test_directory_walk_skips_other_filesystem(tmp_path, monkeypatch, capsys):
     keep = d / "sub" / "kept"
     keep.write_bytes(b"data")
     root_dev = os.lstat(d).st_dev
-    real_lstat = os.lstat
+    real_stat = os.stat
 
     def fake(p, *a, **k):
-        st = real_lstat(p, *a, **k)
-        if str(p).endswith("sub"):
+        st = real_stat(p, *a, **k)
+        if str(p) == "sub":
             return os.stat_result((st.st_mode, st.st_ino, root_dev + 1, *tuple(st)[3:]))
         return st
 
-    monkeypatch.setattr(os, "lstat", fake)
+    monkeypatch.setattr(os, "stat", fake)
     assert Shredder().shred_directory(str(d), dod_passes()) >= 1
     assert keep.read_bytes() == b"data"
     assert "different filesystem" in capsys.readouterr().err
