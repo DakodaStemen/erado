@@ -14,16 +14,17 @@ Overwrites a file in place, optionally reads each pass back, scrubs the file nam
 > **When NOT to use Erado**
 > Per-file overwrite is **not a reliable way to destroy data** on:
 >
-> | Situation | Why | What Erado does | Use instead |
-> |---|---|---|---|
-> | **SSD, NVMe, SD/eMMC, USB flash** | The flash translation layer remaps writes; old cells survive ([Wei et al., FAST'11](https://www.usenix.org/legacy/event/fast11/tech/full_papers/Wei.pdf)) | Blocks (exit 2) when flash/non-rotational is detected | `nvme sanitize`, `hdparm --security-erase`, `blkdiscard -s`, or encrypt-then-destroy-key |
-> | **btrfs, ZFS, bcachefs, f2fs, nilfs2** | Copy-on-write: writes go to new blocks, old ones are freed, not erased (see the [loop-mount test](tests/test_cow_loop.py)) | Blocks (exit 2) | Device-level methods; delete snapshots |
-> | **Storage erado cannot identify** (unknown filesystem or device, non-Linux) | Unknown means unsafe | Blocks (exit 2) | `erado advise` |
-> | **ext3/ext4 `data=journal`, overlay/aufs/tmpfs/ramfs, network and FUSE filesystems** | File data may also live in a journal, another layer, or on a remote server | Overlay/tmpfs/ramfs/`data=journal` warn only and proceed. Network and FUSE mounts warn on their own, but they usually also trigger the blocking `device-unknown` finding (no identifiable backing block device), so in practice they exit 2 unless `--force-unsafe` is given. `--strict` turns warnings into exit 2 | Handle each copy; use device-level methods |
-> | **Snapshots, backups, swap, caches** | Other copies exist outside the file | **Cannot be detected**; no warning, no block | Handle each copy; full-disk encryption + key destruction |
-> | **Anything needing a compliance attestation** | Erado is best-effort and uncertified | Not detectable | A sanitization process per [NIST SP 800-88 Rev. 2](https://csrc.nist.gov/pubs/sp/800/88/r2/final) |
+> | Situation | Why | Use instead |
+> |---|---|---|
+> | **SSD, NVMe, SD/eMMC, USB flash** | The flash translation layer remaps writes; old cells survive ([Wei et al., FAST'11](https://www.usenix.org/legacy/event/fast11/tech/full_papers/Wei.pdf)) | `nvme sanitize`, `hdparm --security-erase`, `blkdiscard -s`, or encrypt-then-destroy-key |
+> | **btrfs, ZFS, bcachefs, f2fs, nilfs2** | Copy-on-write: writes go to new blocks, old ones are freed, not erased (see the [loop-mount test](tests/test_cow_loop.py)) | Device-level methods; delete snapshots |
+> | **Snapshots, backups, journals, swap, caches** | Other copies exist outside the file | Handle each copy; full-disk encryption + key destruction |
+> | **overlayfs, aufs** | A write to a lower-layer file is copied up; the original stays in the lower layer | Shred inside the image/volume the layer comes from |
+> | **NFS, CIFS, FUSE, 9p, virtiofs and other network/remote filesystems** | The remote side decides what happens to old bytes | Ask the storage owner |
+> | **Storage erado cannot identify** | Unknown means unsafe | `erado advise` |
+> | **Anything needing a compliance attestation** | Erado is best-effort and uncertified | A sanitization process per [NIST SP 800-88 Rev. 2](https://csrc.nist.gov/pubs/sp/800/88/r2/final) |
 >
-> Erado exits with code 2 on the *blocking* rows (flash, copy-on-write, unidentifiable storage) unless you pass `--force-unsafe`. Warn-only findings (overlay, tmpfs, ramfs, `data=journal`) do not block; network and FUSE mounts warn but usually also raise the blocking `device-unknown`, so they exit 2 unless `--force-unsafe` is given. `--strict` still rejects warning-level findings even with `--force-unsafe`. Undetectable copies are never reported.
+> Erado **exits with code 2** on every row except snapshots/backups/journals and attestation (it cannot see those) unless you pass `--force-unsafe`. tmpfs/ramfs only warn (the data is in RAM, but swap can hold copies).
 
 ## Install
 
@@ -66,15 +67,16 @@ $ echo $?
 | `--readback` | read-back check after every pass (alias: `--verify`, deprecated name) |
 | `-n`, `--dry-run` | report plan, warnings, refusals; modify nothing (exit 2 if it would refuse) |
 | `--force-unsafe` | proceed on SSD/NVMe/CoW/unidentified storage |
-| `--strict` | any warning is a failure: exit 2, nothing shredded for that target (wins over `--force-unsafe`) |
+| `--strict` | any warning is a failure: exit 2. Storage findings and multi-link files are looked for before anything is modified; a target with one, or whose scan cannot be completed (any unreadable or unscannable entry), is not touched (wins over `--force-unsafe`). A warning that can only arise mid-run (a failed name-scrub rename) still yields exit 2, but **after** the files were modified; the report (`strict_failed_after_mutation`, per-file `name_scrub_failed`) carries that partial outcome. The pre-run scan is not a snapshot: link counts are re-checked on the pinned inode right before each chmod or overwrite |
+| `--cross-mounts` | with `-r`, descend into other mounts. Default: any mount boundary, bind mounts on the same device included, is refused |
 | `--report FILE` | JSON report (`-` = stdout) |
-| `--io {buffered,sync,direct}` | `sync` = `O_SYNC` (default); `direct` = `O_DIRECT`+`O_SYNC` for aligned I/O, falls back with a note |
+| `--io {buffered,sync,direct}` | `sync` = `O_SYNC` (default); `direct` = `O_DIRECT`+`O_SYNC` for aligned I/O, falls back with a note. The `O_DIRECT` descriptor is opened via `/proc/self/fd` from the already-validated descriptor and checked to be the same device+inode and a regular file; otherwise nothing is written |
 | `--no-scrub-names` | keep the original name at unlink time |
 | `-q` | silence warnings and notes (never refusals) |
 | `-r` | recurse into directories |
 | `-v` | per-pass logging |
 
-Exit codes: `0` ok · `1` failure (including read-back mismatch) · `2` refused by storage policy or `--strict` · `130` interrupted.
+Exit codes: `0` ok · `1` failure (including read-back mismatch and a failed permission restore) · `2` refused by storage policy or `--strict` (including a strict warning that only arose after files were modified) · `130` interrupted.
 
 ## Decision flow
 
@@ -129,7 +131,7 @@ SATA gets `hdparm --user-master u --security-erase`; LUKS volumes get `cryptsetu
 
 ## Read-back check
 
-With `--readback`, after each pass the file is `fsync`ed, its page cache is dropped (`posix_fadvise(DONTNEED)`), and it is read back and compared to a BLAKE2b digest computed while writing (works for random passes without storing them). A mismatch keeps the file and exits 1.
+With `--readback`, after each pass the file is `fsync`ed, its page cache is dropped (`posix_fadvise(DONTNEED)`, a hint some filesystems ignore), and it is read back and compared to a BLAKE2b digest computed while writing (works for random passes without storing them). A mismatch keeps the file and exits 1.
 
 > [!WARNING]
 > The read-back check confirms what the OS/device **returns for that logical address**. It catches I/O errors and silent corruption. It does **not** prove physical erasure: a remapping layer (flash, CoW) can answer correctly while old copies remain.
@@ -141,12 +143,14 @@ With `--readback`, after each pass the file is `fsync`ed, its page cache is drop
 ## Behaviour notes
 
 - **Symlinks** are removed, never followed.
-- **Hard links:** all names see the overwritten data; warns (fails under `--strict`).
+- **Only regular files** are overwritten. Device nodes, FIFOs and sockets are refused with an error. Every entry is first pinned with `O_PATH|O_NOFOLLOW` (no driver `open()` runs), validated as a regular file by `fstat` (device, inode, mount id), and only then reopened for I/O through `/proc/self/fd/<pinned fd>`, never by name; the reopened descriptor is `fstat`-checked against the pin. A FIFO or device swapped in later is therefore never opened, and the entry is re-checked (device + inode) before every rename and unlink, all relative to the parent directory descriptor. Without `/proc`, erado refuses. The named target itself is pinned once; storage policy, the `--strict` preflight and the mutation all run on that pin and refuse (exit 2, nothing modified) if the name now leads to a different object.
+- **Hard links:** all names see the overwritten data; warns. Under `--strict` the target is refused before any change (exit 2).
 - **Sparse files:** only allocated extents are overwritten, via `SEEK_DATA`/`SEEK_HOLE`.
-- **File names** are renamed to random names (3 rounds) before unlink. Old names can persist in journals.
-- **Read-only files** are made owner-writable, then shredded.
+- **File names** are renamed to random names (3 rounds) before unlink, with `renameat2(RENAME_NOREPLACE)`: an existing entry is never replaced (a new random name is tried). Where `renameat2` is unavailable (libc, kernel or filesystem), the name is not scrubbed and a warning is raised; there is no fallback to a rename that can replace. Old names can persist in journals.
+- **Read-only files** are made owner-writable, then shredded. The original mode is restored on a best-effort basis: it is attempted, not guaranteed. A failed restore is counted, shown in the report (`permissions_restored: false`, `permission_restore_failures`) and makes the exit status 1.
 - **Interrupted shreds** leave indeterminate content; do not treat as deleted.
-- **Recursive mode** checks the storage of the top-level path only.
+- **Recursive mode** checks the storage of the top-level path only. The walk is anchored to directory file descriptors: the root is opened `O_DIRECTORY|O_NOFOLLOW` (a symlink root, with or without a trailing slash, is refused) and every child is stat'ed, opened, renamed and unlinked relative to its parent descriptor, never by full pathname. Swapping an ancestor for a symlink mid-run cannot redirect anything outside the tree. It refuses to cross any mount boundary, judged by mount id, so same-device bind mounts are not entered either (counted as failures; `--cross-mounts` opts in). Remaining races (source check to mutation): there is no kernel call for "rename only if this inode", "unlink only if this inode" or "rmdir only if this inode", so a hostile process with write access to a directory can still win the instant between the final re-check and the **rename**, the **unlink** or the **rmdir**. It can then cause the swapped-in entry to be renamed or removed, never to be written or followed (and a scrub rename never replaces an existing entry, see below). **Do not run erado in directories that untrusted processes can write to.** The user-named path is resolved once (pinned).
+- **Failure keeps the file.** After any error the file is not unlinked and its original permissions are restored through the validated descriptor (so it holds even if the name was already scrubbed or an interrupt lands mid-way); its content may be partly overwritten.
 
 Details and limits: [THREAT_MODEL.md](THREAT_MODEL.md) (adversary tiers, media matrix).
 

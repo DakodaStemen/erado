@@ -77,7 +77,7 @@ def test_dry_run_directory_keeps_tree(tmp_path):
 def hdd_storage(monkeypatch):
     """Pretend the target is on plain rotational ext4 so the fail-closed policy
     (which would refuse on this host's real SSD/NVMe) does not interfere."""
-    monkeypatch.setattr(cli, "analyze_path", lambda path: [])
+    monkeypatch.setattr(cli, "analyze_pinned", lambda pin: [])
 
 
 def test_cli_dry_run_exit_zero(tmp_path, hdd_storage):

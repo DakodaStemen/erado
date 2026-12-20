@@ -4,6 +4,7 @@ import os
 import pytest
 
 from erado.patterns import dod_passes
+from erado import shredder
 from erado.shredder import Shredder
 
 
@@ -11,11 +12,11 @@ def test_name_scrub_renames_before_unlink(tmp_path, monkeypatch):
     f = tmp_path / "very-secret-name.txt"
     f.write_bytes(b"x" * 100)
     seen = []
-    real = os.rename
-    monkeypatch.setattr(os, "rename", lambda a, b: (seen.append((a, b)), real(a, b))[1])
+    real = shredder._rename_noreplace
+    monkeypatch.setattr(shredder, "_rename_noreplace", lambda d, a, b: (seen.append((a, b)), real(d, a, b))[1])
     Shredder().shred(str(f), dod_passes())
     assert len(seen) == 3
-    assert seen[0][0] == str(f)
+    assert seen[0][0] == "very-secret-name.txt"  # relative to the directory fd, never a full path
     assert all("very-secret-name" not in b for _, b in seen)
     assert os.listdir(tmp_path) == []
 
@@ -23,7 +24,7 @@ def test_name_scrub_renames_before_unlink(tmp_path, monkeypatch):
 def test_name_scrub_disabled(tmp_path, monkeypatch):
     f = tmp_path / "n"
     f.write_bytes(b"x")
-    monkeypatch.setattr(os, "rename", lambda *a: pytest.fail("renamed"))
+    monkeypatch.setattr(os, "rename", lambda *a, **k: pytest.fail("renamed"))
     Shredder(scrub_names=False).shred(str(f), dod_passes())
     assert not f.exists()
 
@@ -111,11 +112,13 @@ def test_direct_io_contents_correct(tmp_path):
     f.write_bytes(os.urandom(2 * 2**20 + 77))
     sh = Shredder(io_mode="direct", scrub_names=False)
     rec = {}
-    fd = sh._open(str(f), rec)
+    pin = os.open(str(f), os.O_PATH)
+    fd = sh._open(pin, rec)
     try:
         sh._write_pass(fd, f.stat().st_size, b"\xff")
     finally:
         os.close(fd)
+        os.close(pin)
         if sh._dfd is not None:
             os.close(sh._dfd)
     assert f.read_bytes() == b"\xff" * (2 * 2**20 + 77)

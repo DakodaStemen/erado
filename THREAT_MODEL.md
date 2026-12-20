@@ -13,7 +13,9 @@ document says what it does and does not defend against.
 | Flash (SSD, NVMe, SD/eMMC, USB stick) | No: the flash translation layer remaps writes (Wei et al., FAST'11) | **Refuses** unless `--force-unsafe`. |
 | Copy-on-write / log-structured FS (btrfs, ZFS, bcachefs, f2fs, nilfs2) | No: writes go to new blocks, old ones are freed not erased | **Refuses** unless `--force-unsafe`. |
 | Storage erado cannot identify | Unknown | **Refuses** unless `--force-unsafe`. |
-| tmpfs / overlayfs / network or FUSE filesystems | Not the device you think | Warns; `--strict` turns the warning into a failure. |
+| overlayfs / aufs | A write to a lower-layer file is copied up; the original stays below | **Refuses** unless `--force-unsafe`. |
+| Network or FUSE filesystems (nfs, cifs, fuse.*, 9p, virtiofs, ...) | Remote side decides | **Refuses** unless `--force-unsafe`. |
+| tmpfs / ramfs | Data is in RAM; swap or hibernation may hold copies | Warns; `--strict` turns the warning into a failure. |
 | Snapshots, backups, thumbnails, swap, editor temp files, other hard links | Out of scope: other copies exist | Warns about hard links; cannot see the rest. |
 
 Detection is heuristic (`/proc/self/mountinfo`, `/sys/block/*/queue`). A
@@ -61,9 +63,28 @@ while the old copy remains. The JSON report says so in its `note` field.
 - Sparse files: only allocated extents are overwritten; holes hold no data.
   If the filesystem cannot report extents, the whole file is written.
 - `O_DIRECT` is used for aligned I/O only and falls back to `O_SYNC` (with a note)
-  where unsupported; it does not change the device-level limits above.
-- Recursive mode checks the storage of the top-level target only; a different
-  filesystem mounted inside the tree is not re-checked.
+  where unsupported; it does not change the device-level limits above. The
+  `O_DIRECT` descriptor is reopened from the validated one (`/proc/self/fd`) and
+  checked for the same device+inode.
+- Recursive mode checks the storage of the top-level target only. The walk is
+  anchored to directory file descriptors (root opened `O_DIRECTORY|O_NOFOLLOW`,
+  children stat'ed, opened, renamed and unlinked relative to the parent
+  descriptor), so an ancestor swapped mid-run cannot redirect an operation. Any
+  mount boundary, same-device bind mounts included, is refused by mount id
+  (reported as failures) unless `--cross-mounts` is given. Remaining race: no
+  kernel call renames, unlinks or rmdirs "only if this inode", so a local
+  attacker with write access to a directory can swap an entry in the instant
+  between the final device+inode re-check and the rename, the unlink or the
+  rmdir; the swapped-in entry can be renamed or removed, but never written or
+  followed (scrub renames use renameat2 RENAME_NOREPLACE and never replace an
+  existing entry). Do not run erado in directories that untrusted processes can
+  write to. The named target is pinned once (O_PATH|O_NOFOLLOW) and storage
+  policy, preflight and mutation all run on that pin; file I/O is opened only
+  through /proc/self/fd of an O_PATH pin, never by directory-entry name.
+- Only regular files are overwritten; device nodes, FIFOs and sockets are refused.
+- Reflinked/deduplicated extents (shared by another file on xfs or ext4) and
+  filesystem snapshots are not detected; overwriting in place may leave the other
+  file's copy untouched or break sharing.
 - Interrupted runs leave indeterminate content; do not treat as deleted.
 - Power loss mid-pass leaves partial overwrites.
 - Not evaluated against any certification scheme.
