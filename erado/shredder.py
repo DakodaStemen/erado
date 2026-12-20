@@ -170,8 +170,6 @@ class Shredder:
             fd = self._open(path, rec)
         except OSError as exc:
             print(f"erado: cannot open {path}: {exc}", file=sys.stderr)
-            if restore_mode is not None:
-                os.chmod(path, restore_mode)
             if self.progress:
                 self.progress.finish_file(path, False)
             raise
@@ -463,7 +461,7 @@ class Shredder:
                     foreign = True
                 if foreign:
                     failures += 1
-                    print(f"guttman: error: skipping {dp}: different filesystem "
+                    print(f"erado: error: skipping {dp}: different filesystem "
                           "(or unreadable); not scanned", file=sys.stderr)
                     continue
                 keep.append(d)
