@@ -866,12 +866,33 @@ class Shredder:
                     st = os.fstat(target.fd)
                     if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
                         warnings.append(_nlink_msg(target.path, st.st_nlink))
+                # The target's own parent loses an entry (rename + unlink, or
+                # rmdir of a recursive root): the same permission rules apply.
+                self._check_dir_removal(target.pfd, target.st, target.path)
             except (OSError, RecursionError) as exc:
                 errors.append(f"{target.path}: {exc}")
         finally:
             if own is not None:
                 own.close()
         return warnings, errors
+
+    @staticmethod
+    def _check_dir_removal(dir_fd, entry_st, display):
+        """Can the caller remove (and rename) an entry of this directory?
+        Needs write+search on the directory with the effective IDs (a read-only
+        mount fails the W_OK probe too), and in a sticky directory the caller
+        must own the entry or the directory, or be root. Raises OSError
+        (EACCES/EPERM). A scan of the permission bits only: it does not hold
+        anything, and CAP_FOWNER/ACL oddities are not modelled beyond what
+        faccessat reports."""
+        if not os.access(".", os.W_OK | os.X_OK, dir_fd=dir_fd, effective_ids=True):
+            raise OSError(errno.EACCES, f"cannot remove or rename {display}: "
+                                        "its directory is not writable/searchable")
+        dst = os.fstat(dir_fd)
+        euid = os.geteuid()
+        if dst.st_mode & stat.S_ISVTX and euid not in (0, dst.st_uid, entry_st.st_uid):
+            raise OSError(errno.EPERM, f"cannot remove or rename {display}: sticky directory "
+                                       "and it is owned by neither you nor the directory")
 
     def _preflight_dir(self, dfd, display, scope, warnings, errors):
         try:
@@ -883,12 +904,14 @@ class Shredder:
             child = os.path.join(display, name)
             try:
                 st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                self._check_dir_removal(dfd, st, child)
                 if stat.S_ISDIR(st.st_mode):
                     self._check_boundary(scope, st, child, dir_fd=dfd, name=name)
                     # Read-only scan: the child is opened by name with
                     # O_DIRECTORY|O_NOFOLLOW and its identity re-checked. A
-                    # swap here can only misdirect this scan; mutation re-checks
-                    # every entry against its own pin (documented residual).
+                    # swap here can only misdirect this scan. Preflight does
+                    # NOT repeat mutation's post-open identity check against a
+                    # per-entry pin; mutation does that itself (residual).
                     sub = os.open(name, DIR_FLAGS, dir_fd=dfd)
                     try:
                         self._preflight_dir(sub, child, scope, warnings, errors)
