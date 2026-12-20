@@ -1,19 +1,19 @@
 [build-system]
-requires = ["setuptools>=64"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "guttman"
+name = "erado"
 dynamic = ["version"]
 description = "Best-effort secure file shredder for Linux with read-back verification and storage-aware warnings (SSD, btrfs, ZFS)"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Dakoda Stemen" }]
 keywords = ["secure-delete", "shred", "secure-erase", "crypto-erase", "data-sanitization", "nist-800-88", "security"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: POSIX :: Linux",
     "Topic :: Security",
     "Topic :: System :: Filesystems",
@@ -23,7 +23,7 @@ classifiers = [
 test = ["pytest"]
 
 [project.scripts]
-guttman = "guttman.cli:main"
+erado = "erado.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/DakodaStemen/erado"
@@ -31,10 +31,10 @@ Changelog = "https://github.com/DakodaStemen/erado/blob/main/CHANGELOG.md"
 "Threat model" = "https://github.com/DakodaStemen/erado/blob/main/THREAT_MODEL.md"
 
 [tool.setuptools.dynamic]
-version = { attr = "guttman.__version__" }
+version = { attr = "erado.__version__" }
 
 [tool.setuptools.packages.find]
-include = ["guttman*"]
+include = ["erado*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

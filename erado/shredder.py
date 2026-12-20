@@ -8,7 +8,7 @@ import stat
 import sys
 from dataclasses import dataclass
 
-from guttman.patterns import RANDOM, _tile
+from erado.patterns import RANDOM, _tile
 
 # 768 KiB. Must be a multiple of 3 so the 3-byte Gutmann patterns stay in
 # phase from one block to the next (a power-of-two block would restart the
@@ -77,7 +77,7 @@ class Shredder:
 
     def _warn(self, msg):
         self.warnings += 1
-        print(f"guttman: warning: {msg}", file=sys.stderr)
+        print(f"erado: warning: {msg}", file=sys.stderr)
 
     def shred(self, path: str, passes: list) -> None:
         rec = {"path": path, "status": "failed", "passes": len(passes),
@@ -148,7 +148,7 @@ class Shredder:
         try:
             fd = self._open(path, rec)
         except OSError as exc:
-            print(f"guttman: cannot open {path}: {exc}", file=sys.stderr)
+            print(f"erado: cannot open {path}: {exc}", file=sys.stderr)
             if restore_mode is not None:
                 os.chmod(path, restore_mode)
             if self.progress:
@@ -209,7 +209,7 @@ class Shredder:
             else:
                 rec["io"] = "O_SYNC (O_DIRECT unsupported on this platform)"
             if self._dfd is None:
-                print(f"guttman: note: {path}: {rec['io']}", file=sys.stderr)
+                print(f"erado: note: {path}: {rec['io']}", file=sys.stderr)
         return fd
 
     def _extents(self, fd, size):
@@ -367,7 +367,7 @@ class Shredder:
                     self.shred(fpath, passes)
                 except Exception as exc:
                     failures += 1
-                    print(f"guttman: error: {fpath}: {exc}", file=sys.stderr)
+                    print(f"erado: error: {fpath}: {exc}", file=sys.stderr)
             if self.dry_run:
                 continue
             try:
@@ -376,5 +376,5 @@ class Shredder:
                     print(f"  {dirpath}: removed")
             except OSError as exc:
                 failures += 1
-                print(f"guttman: error: could not remove {dirpath}: {exc}", file=sys.stderr)
+                print(f"erado: error: could not remove {dirpath}: {exc}", file=sys.stderr)
         return failures

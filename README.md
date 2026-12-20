@@ -1,6 +1,6 @@
 # Erado
 
-Formerly Guttman.
+Formerly named Guttman.
 
 **Best-effort secure file shredder for Linux with read-back verification and storage-aware warnings: tells you when overwriting cannot work (SSD, btrfs, ZFS) and what to use instead.**
 
@@ -8,26 +8,27 @@ Formerly Guttman.
 [![Python](https://img.shields.io/badge/Python-3.10+-3776AB.svg)](https://www.python.org)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Overwrites a file in place, optionally reads each pass back, scrubs the file name, then unlinks it. Pure standard library. **It refuses to run where overwriting cannot work**, and `guttman advise` prints the whole-device commands that do.
+Overwrites a file in place, optionally reads each pass back, scrubs the file name, then unlinks it. Pure standard library. **It refuses to run where overwriting cannot work**, and `erado advise` prints the whole-device commands that do.
 
 > [!CAUTION]
-> **When NOT to use Guttman**
+> **When NOT to use Erado**
 > Per-file overwrite is **not a reliable way to destroy data** on:
 >
-> | Situation | Why | Use instead |
-> |---|---|---|
-> | **SSD, NVMe, SD/eMMC, USB flash** | The flash translation layer remaps writes; old cells survive ([Wei et al., FAST'11](https://www.usenix.org/legacy/event/fast11/tech/full_papers/Wei.pdf)) | `nvme sanitize`, `hdparm --security-erase`, `blkdiscard -s`, or encrypt-then-destroy-key |
-> | **btrfs, ZFS, bcachefs, f2fs, nilfs2** | Copy-on-write: writes go to new blocks, old ones are freed, not erased (see the [loop-mount test](tests/test_cow_loop.py)) | Device-level methods; delete snapshots |
-> | **Snapshots, backups, journals, swap, caches** | Other copies exist outside the file | Handle each copy; full-disk encryption + key destruction |
-> | **Storage guttman cannot identify** | Unknown means unsafe | `guttman advise` |
-> | **Anything needing a compliance attestation** | Guttman is best-effort and uncertified | A sanitization process per [NIST SP 800-88 Rev. 2](https://csrc.nist.gov/pubs/sp/800/88/r2/final) |
+> | Situation | Why | What Erado does | Use instead |
+> |---|---|---|---|
+> | **SSD, NVMe, SD/eMMC, USB flash** | The flash translation layer remaps writes; old cells survive ([Wei et al., FAST'11](https://www.usenix.org/legacy/event/fast11/tech/full_papers/Wei.pdf)) | Blocks (exit 2) when flash/non-rotational is detected | `nvme sanitize`, `hdparm --security-erase`, `blkdiscard -s`, or encrypt-then-destroy-key |
+> | **btrfs, ZFS, bcachefs, f2fs, nilfs2** | Copy-on-write: writes go to new blocks, old ones are freed, not erased (see the [loop-mount test](tests/test_cow_loop.py)) | Blocks (exit 2) | Device-level methods; delete snapshots |
+> | **Storage erado cannot identify** (unknown filesystem or device, non-Linux) | Unknown means unsafe | Blocks (exit 2) | `erado advise` |
+> | **ext3/ext4 `data=journal`, overlay/aufs/tmpfs/ramfs, network and FUSE filesystems** | File data may also live in a journal, another layer, or on a remote server | Overlay/tmpfs/ramfs/`data=journal` warn only and proceed. Network and FUSE mounts warn on their own, but they usually also trigger the blocking `device-unknown` finding (no identifiable backing block device), so in practice they exit 2 unless `--force-unsafe` is given. `--strict` turns warnings into exit 2 | Handle each copy; use device-level methods |
+> | **Snapshots, backups, swap, caches** | Other copies exist outside the file | **Cannot be detected**; no warning, no block | Handle each copy; full-disk encryption + key destruction |
+> | **Anything needing a compliance attestation** | Erado is best-effort and uncertified | Not detectable | A sanitization process per [NIST SP 800-88 Rev. 2](https://csrc.nist.gov/pubs/sp/800/88/r2/final) |
 >
-> Guttman **exits with code 2** on the first four unless you pass `--force-unsafe`.
+> Erado exits with code 2 on the *blocking* rows (flash, copy-on-write, unidentifiable storage) unless you pass `--force-unsafe`. Warn-only findings (overlay, tmpfs, ramfs, `data=journal`) do not block; network and FUSE mounts warn but usually also raise the blocking `device-unknown`, so they exit 2 unless `--force-unsafe` is given. `--strict` still rejects warning-level findings even with `--force-unsafe`. Undetectable copies are never reported.
 
 ## Install
 
 ```bash
-pip install git+https://github.com/DakodaStemen/erado.git   # gives you the `guttman` command
+pip install git+https://github.com/DakodaStemen/erado.git   # gives you the `erado` command
 # or from a checkout
 pip install -e ".[test]"
 ```
@@ -37,22 +38,22 @@ Python 3.10+, Linux. No runtime dependencies. (Not yet on PyPI; a Trusted Publis
 ## Usage
 
 ```bash
-guttman secret.txt                      # DoD-style 3 passes, if storage is suitable
-guttman --readback secret.txt           # + read each pass back and compare
-guttman -n -r ./private/                # dry run: plan, warnings and refusals; changes nothing
-guttman --strict --report out.json f    # any warning => exit 2, JSON report
-guttman advise /path/or/dev/nvme0n1     # print (never run) the right sanitize commands
-guttman --force-unsafe secret.txt       # override the refusal (you accept it may not work)
+erado secret.txt                      # 3 passes (zeros, ones, random), if storage is suitable
+erado --readback secret.txt           # + read each pass back and compare
+erado -n -r ./private/                # dry run: plan, warnings and refusals; changes nothing
+erado --strict --report out.json f    # any warning => exit 2, JSON report
+erado advise /path/or/dev/nvme0n1     # print (never run) the right sanitize commands
+erado --force-unsafe secret.txt       # override the refusal (you accept it may not work)
 ```
 
 What a refusal looks like (real output from a dry run on an NVMe-backed ext4 volume):
 
 ```text
-$ guttman -n ./scratch-dir
-guttman: would refuse: ./scratch-dir: backing device is flash (SSD/NVMe): wear-levelling remaps
+$ erado -n ./scratch-dir
+erado: would refuse: ./scratch-dir: backing device is flash (SSD/NVMe): wear-levelling remaps
 writes, so old cells can survive an overwrite. TRIM/discard is supported - run `fstrim` after
 deleting, but TRIM is not a secure erase.
-guttman: ./scratch-dir: overwriting is not reliable here. Run `guttman advise ./scratch-dir` for
+erado: ./scratch-dir: overwriting is not reliable here. Run `erado advise ./scratch-dir` for
 what to do instead, or pass --force-unsafe to shred anyway.
 $ echo $?
 2
@@ -79,11 +80,11 @@ Exit codes: `0` ok · `1` failure (including read-back mismatch) · `2` refused 
 
 ```mermaid
 flowchart TD
-    A[guttman PATH] --> B{symlink?}
+    A[erado PATH] --> B{symlink?}
     B -- yes --> L[scrub name + unlink link only<br/>target untouched]
     B -- no --> C[detect storage:<br/>mountinfo + /sys]
     C --> D{SSD/NVMe, CoW or<br/>unknown storage?}
-    D -- yes, no --force-unsafe --> R[REFUSE, exit 2<br/>suggest guttman advise]
+    D -- yes, no --force-unsafe --> R[REFUSE, exit 2<br/>suggest erado advise]
     D -- no / forced --> S{--strict and<br/>any warning?}
     S -- yes --> R2[REFUSE, exit 2]
     S -- no --> E{--dry-run?}
@@ -109,12 +110,12 @@ flowchart TD
 
 Gutmann's own epilogue to the 1996 paper says SSDs "are a totally different technology than magnetic media, and require totally different deletion techniques" and that overwriting through the flash translation layer cannot be relied on ([source](https://www.cs.auckland.ac.nz/~pgut001/pubs/secure_del.html)).
 
-## `guttman advise`
+## `erado advise`
 
 Prints, **never executes**, the commands that fit the detected device, with a mapping to SP 800-88 *Clear* / *Purge* / *Destroy*:
 
 ```text
-$ guttman advise /dev/nvme0n1          (excerpt)
+$ erado advise /dev/nvme0n1          (excerpt)
 NVMe (/dev/nvme0n1) - Purge:
   nvme id-ctrl /dev/nvme0 -H | grep -i sanicap     # which sanitize actions exist
   nvme sanitize /dev/nvme0 --sanact=4              # crypto erase (if supported)
@@ -169,9 +170,6 @@ Environment: AMD Ryzen 7 5800H, Linux 7.0 x86_64, Python 3.14.7, ext4 on LVM ove
 - P. Gutmann, *Secure Deletion of Data from Magnetic and Solid-State Memory* (USENIX Security 1996), incl. epilogue: <https://www.cs.auckland.ac.nz/~pgut001/pubs/secure_del.html>
 - M. Wei et al., *Reliably Erasing Data From Flash-Based Solid State Drives*, USENIX FAST '11: <https://www.usenix.org/legacy/event/fast11/tech/full_papers/Wei.pdf>
 
-> [!NOTE]
-> **Spelling:** the project is *Guttman*; the method is named after cryptographer Peter **Gutmann**. The CLI flag is `--method gutmann`. The repo name is kept as-is.
-
 ## Development
 
 ```bash
@@ -180,10 +178,10 @@ make ci      # ruff check + pytest + build; loop-mount btrfs/ext4 tests need roo
 ```
 
 ```text
-guttman/
+erado/
 ├── cli.py        arguments, policy (refuse / --strict), report
 ├── shredder.py   write/read-back loop, sparse, O_SYNC/O_DIRECT, name scrubbing
-├── advise.py     `guttman advise`: print-only sanitize commands
+├── advise.py     `erado advise`: print-only sanitize commands
 ├── detect.py     SSD, CoW, journal, layered/network detection
 ├── patterns.py   DoD / Gutmann (legacy) / random
 └── progress.py   progress bar

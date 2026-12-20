@@ -1,6 +1,6 @@
 import os
 
-from guttman import advise, cli
+from erado import advise, cli
 
 
 def _sysfs(root, disk="nvme0n1", rot="0", luks=False):
@@ -68,5 +68,5 @@ def test_advise_never_executes(tmp_path, monkeypatch):
 
 def test_advise_subcommand_output_and_missing(tmp_path, capsys):
     assert cli.main(["advise", str(tmp_path)]) == 0
-    assert "guttman advise" in capsys.readouterr().out
+    assert "erado advise" in capsys.readouterr().out
     assert cli.main(["advise", str(tmp_path / "nope")]) == 1

@@ -53,8 +53,8 @@ jobs:
         run: python -m pytest -v -rs
       - name: Smoke-test console script
         run: |
-          guttman --version
-          guttman advise . > /dev/null
+          erado --version
+          erado advise . > /dev/null
 
   lint:
     runs-on: ubuntu-24.04

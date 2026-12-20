@@ -1,22 +1,22 @@
-"""guttman command line."""
+"""erado command line."""
 import argparse
 import datetime
 import json
 import os
 import sys
 
-from guttman import __version__
-from guttman.detect import analyze_path, blocking
-from guttman.patterns import LEGACY_METHODS, METHODS, random_passes
-from guttman.progress import Progress
-from guttman.shredder import IO_MODES, Shredder
+from erado import __version__
+from erado.detect import analyze_path, blocking
+from erado.patterns import LEGACY_METHODS, METHODS, random_passes
+from erado.progress import Progress
+from erado.shredder import IO_MODES, Shredder
 
 EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_INTERRUPTED = 0, 1, 2, 130
 
 EPILOG = """\
 Best-effort tool. Overwriting cannot work on SSD/NVMe, copy-on-write
-filesystems (btrfs, ZFS) or storage guttman cannot identify: it REFUSES those
-by default (override: --force-unsafe). `guttman advise PATH|DEVICE` prints the
+filesystems (btrfs, ZFS) or storage erado cannot identify: it REFUSES those
+by default (override: --force-unsafe). `erado advise PATH|DEVICE` prints the
 whole-device commands that do work (nvme sanitize, hdparm --security-erase,
 blkdiscard -s, cryptsetup luksErase). Nothing is executed.
 
@@ -30,9 +30,9 @@ NOTE = ("A read-back check confirms what the OS/device returned. It is not evide
 
 def build_parser():
     p = argparse.ArgumentParser(
-        prog="guttman",
+        prog="erado",
         description="Best-effort secure file shredder for Linux with read-back "
-                    "verification and storage-aware warnings. (Also: `guttman advise "
+                    "verification and storage-aware warnings. (Also: `erado advise "
                     "PATH|DEVICE` for whole-device sanitization commands.)",
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -69,7 +69,7 @@ def build_parser():
                         "(O_DIRECT+O_SYNC, falls back to sync if unsupported)")
     p.add_argument("--no-scrub-names", action="store_true",
                    help="do not rename files to random names before unlinking")
-    p.add_argument("--version", action="version", version=f"guttman {__version__}")
+    p.add_argument("--version", action="version", version=f"erado {__version__}")
     p.add_argument("files", nargs="+", metavar="FILE")
     return p
 
@@ -91,20 +91,20 @@ def _write_report(path, report):
 def main(argv=None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "advise":   # to shred a file literally named "advise": ./advise
-        from guttman import advise
+        from erado import advise
         return advise.main(argv[1:])
 
     args = build_parser().parse_args(argv)
 
     if args.method == "random":
         if args.passes < 1:
-            print("guttman: --passes must be >= 1", file=sys.stderr)
+            print("erado: --passes must be >= 1", file=sys.stderr)
             return EXIT_FAIL
         passes = random_passes(args.passes)
     else:
         passes = METHODS[args.method]()
     if args.method in LEGACY_METHODS and not args.quiet:
-        print(f"guttman: note: method '{args.method}' is legacy (aimed at 1990s MFM/RLL "
+        print(f"erado: note: method '{args.method}' is legacy (aimed at 1990s MFM/RLL "
               "drives); it adds time, not security, on modern media.", file=sys.stderr)
 
     show = args.progress if args.progress is not None else sys.stderr.isatty()
@@ -122,7 +122,7 @@ def main(argv=None) -> int:
             res = {"target": target, "status": "failed", "findings": []}
             results.append(res)
             if not os.path.exists(target) and not os.path.islink(target):
-                print(f"guttman: {target}: no such file or directory", file=sys.stderr)
+                print(f"erado: {target}: no such file or directory", file=sys.stderr)
                 res["error"] = "no such file or directory"
                 errors += 1
                 continue
@@ -137,30 +137,30 @@ def main(argv=None) -> int:
                 refused += 1
                 verb = "would refuse" if args.dry_run else "refusing"
                 for f in blockers:
-                    print(f"guttman: {verb}: {target}: {f.message}", file=sys.stderr)
-                print(f"guttman: {target}: overwriting is not reliable here. Run "
-                      f"`guttman advise {target}` for what to do instead, or pass "
+                    print(f"erado: {verb}: {target}: {f.message}", file=sys.stderr)
+                print(f"erado: {target}: overwriting is not reliable here. Run "
+                      f"`erado advise {target}` for what to do instead, or pass "
                       "--force-unsafe to shred anyway.", file=sys.stderr)
                 continue
             if args.strict and warns:
                 res["status"] = "refused"
                 refused += 1
                 for f in warns:
-                    print(f"guttman: --strict: {target}: {f.message}", file=sys.stderr)
+                    print(f"erado: --strict: {target}: {f.message}", file=sys.stderr)
                 continue
             if not args.quiet:
                 for f in findings:
                     if f.level == "warn":
                         extra = " (proceeding: --force-unsafe)" if f in blockers else ""
-                        print(f"guttman: warning: {target}: {f.message}{extra}", file=sys.stderr)
+                        print(f"erado: warning: {target}: {f.message}{extra}", file=sys.stderr)
                     elif f.code == "journal":
-                        print(f"guttman: note: {target}: {f.message}", file=sys.stderr)
+                        print(f"erado: note: {target}: {f.message}", file=sys.stderr)
 
             first = len(shredder.records)
             try:
                 if os.path.isdir(target) and not os.path.islink(target):
                     if not args.recursive:
-                        print(f"guttman: {target}: is a directory (use -r)", file=sys.stderr)
+                        print(f"erado: {target}: is a directory (use -r)", file=sys.stderr)
                         res["error"] = "is a directory (use -r)"
                         errors += 1
                         continue
@@ -184,7 +184,7 @@ def main(argv=None) -> int:
                 rc = EXIT_INTERRUPTED
                 break
             except Exception as exc:
-                print(f"guttman: {target}: {exc}", file=sys.stderr)
+                print(f"erado: {target}: {exc}", file=sys.stderr)
                 res["error"] = str(exc)
                 errors += 1
             finally:
@@ -192,7 +192,7 @@ def main(argv=None) -> int:
     finally:
         if args.report:
             report = {
-                "tool": "guttman",
+                "tool": "erado",
                 "version": __version__,
                 "generated_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
                 "method": args.method,
@@ -209,13 +209,13 @@ def main(argv=None) -> int:
             try:
                 _write_report(args.report, report)
             except OSError as exc:
-                print(f"guttman: cannot write report: {exc}", file=sys.stderr)
+                print(f"erado: cannot write report: {exc}", file=sys.stderr)
                 errors += 1
 
     if rc is not None:
         return rc
     if args.strict and shredder.warnings:
-        print("guttman: --strict: warnings were raised during shredding", file=sys.stderr)
+        print("erado: --strict: warnings were raised during shredding", file=sys.stderr)
         return EXIT_REFUSED
     if refused:
         return EXIT_REFUSED

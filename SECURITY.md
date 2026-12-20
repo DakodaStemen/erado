@@ -10,7 +10,7 @@ Please report privately via GitHub: **Security → Report a vulnerability**
 (<https://github.com/DakodaStemen/erado/security/advisories/new>).
 Do not open a public issue for an undisclosed vulnerability.
 
-Include the version (`guttman --version`), filesystem/device, and a
+Include the version (`erado --version`), filesystem/device, and a
 reproduction. Expect an acknowledgement; there is no guaranteed response time
 (single-maintainer project).
 
@@ -24,6 +24,6 @@ reproduction. Expect an acknowledgement; there is no guaranteed response time
 
 ## What does not
 
-Guttman is documented as **best-effort**. Data remaining after shredding on
+Erado is documented as **best-effort**. Data remaining after shredding on
 SSD/NVMe, copy-on-write filesystems, snapshots, journals or backups is a known
 and documented limitation, not a vulnerability. See [THREAT_MODEL.md](THREAT_MODEL.md).

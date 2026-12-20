@@ -1,4 +1,4 @@
-"""`guttman advise` - print (never run) the right whole-device sanitization commands.
+"""`erado advise` - print (never run) the right whole-device sanitization commands.
 
 Everything here only READS /proc, /sys and stat(). The commands in the output
 are text for a human to review and run. Most of them destroy a whole device.
@@ -16,10 +16,10 @@ import stat
 import sys
 from dataclasses import dataclass, field
 
-from guttman.detect import find_mount, parse_mountinfo, _read
+from erado.detect import find_mount, parse_mountinfo, _read
 
 WARNING = (
-    "These commands DESTROY ALL DATA on the whole device. guttman does not run\n"
+    "These commands DESTROY ALL DATA on the whole device. erado does not run\n"
     "them. Check the device name twice, unmount it, and prefer booting from\n"
     "other media for the system disk."
 )
@@ -133,7 +133,7 @@ def advise(info: DeviceInfo) -> str:
     dev = f"/dev/{info.disk}" if info.disk else "/dev/DEVICE"
     L = []
     add = L.append
-    add(f"guttman advise: {info.target}")
+    add(f"erado advise: {info.target}")
     add("=" * 60)
     add(f"filesystem : {info.fstype or 'n/a'}")
     add(f"device     : {info.devnode or 'unknown'}"
@@ -148,7 +148,7 @@ def advise(info: DeviceInfo) -> str:
         add(f"  - {c}")
     add("")
     add("NIST SP 800-88 Rev. 2 mapping (summary; read the publication for normative text)")
-    add("  Clear   : logical overwrite via normal I/O. guttman does this for files on")
+    add("  Clear   : logical overwrite via normal I/O. erado does this for files on")
     add("            rotational, non-CoW storage. Not reliable on flash/CoW.")
     add("  Purge   : device-level sanitize / secure erase / cryptographic erase (below).")
     add("  Destroy : physical destruction. Use when Purge is unavailable or unverifiable.")
@@ -189,7 +189,7 @@ def advise(info: DeviceInfo) -> str:
         add("detected under this target. If you use LUKS elsewhere: encrypt first, destroy the key later.")
     add("")
     if info.rotational is True and info.fstype not in {"btrfs", "zfs", "bcachefs", "f2fs", "nilfs2"}:
-        add("Rotational disk, single file: `guttman -m dod FILE` is a Clear-level technique.")
+        add("Rotational disk, single file: `erado -m dod FILE` is a Clear-level technique.")
         add("Whole rotational disk: ATA Secure Erase above, or a single full-device overwrite pass.")
     else:
         add("Single file on this storage: no reliable per-file option. Migrate what you keep, then")
@@ -200,7 +200,7 @@ def advise(info: DeviceInfo) -> str:
 def main(argv=None) -> int:
     import argparse
     p = argparse.ArgumentParser(
-        prog="guttman advise",
+        prog="erado advise",
         description="Print (never execute) the whole-device sanitization commands appropriate "
                     "for a path or block device, with an SP 800-88 clear/purge mapping.")
     p.add_argument("target", metavar="PATH|DEVICE")
@@ -208,7 +208,7 @@ def main(argv=None) -> int:
     try:
         info = inspect_target(args.target)
     except OSError as exc:
-        print(f"guttman advise: {args.target}: {exc}", file=sys.stderr)
+        print(f"erado advise: {args.target}: {exc}", file=sys.stderr)
         return 1
     sys.stdout.write(advise(info))
     return 0

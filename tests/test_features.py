@@ -5,10 +5,10 @@ import sys
 
 import pytest
 
-from guttman import cli, detect
-from guttman.patterns import _tile, dod_passes, gutmann_passes
-from guttman.progress import Progress
-from guttman.shredder import BLOCK, Shredder, VerifyError
+from erado import cli, detect
+from erado.patterns import _tile, dod_passes, gutmann_passes
+from erado.progress import Progress
+from erado.shredder import BLOCK, Shredder, VerifyError
 
 
 def test_block_keeps_three_byte_patterns_in_phase():
@@ -211,5 +211,5 @@ def test_analyze_real_path_does_not_crash(tmp_path):
 
 
 def test_module_and_entry_point():
-    r = subprocess.run([sys.executable, "-m", "guttman", "--version"], capture_output=True, text=True)
-    assert r.returncode == 0 and "guttman" in r.stdout
+    r = subprocess.run([sys.executable, "-m", "erado", "--version"], capture_output=True, text=True)
+    assert r.returncode == 0 and "erado" in r.stdout
