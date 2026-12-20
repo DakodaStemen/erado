@@ -19,11 +19,11 @@ Overwrites a file in place, optionally reads each pass back, scrubs the file nam
 > | **SSD, NVMe, SD/eMMC, USB flash** | The flash translation layer remaps writes; old cells survive ([Wei et al., FAST'11](https://www.usenix.org/legacy/event/fast11/tech/full_papers/Wei.pdf)) | Blocks (exit 2) when flash/non-rotational is detected | `nvme sanitize`, `hdparm --security-erase`, `blkdiscard -s`, or encrypt-then-destroy-key |
 > | **btrfs, ZFS, bcachefs, f2fs, nilfs2** | Copy-on-write: writes go to new blocks, old ones are freed, not erased (see the [loop-mount test](tests/test_cow_loop.py)) | Blocks (exit 2) | Device-level methods; delete snapshots |
 > | **Storage erado cannot identify** (unknown filesystem or device, non-Linux) | Unknown means unsafe | Blocks (exit 2) | `erado advise` |
-> | **ext3/ext4 `data=journal`, overlay/aufs/tmpfs/ramfs, network and FUSE filesystems** | File data may also live in a journal, another layer, or on a remote server | Warns only and proceeds; `--strict` turns the warning into exit 2 | Handle each copy; use device-level methods |
+> | **ext3/ext4 `data=journal`, overlay/aufs/tmpfs/ramfs, network and FUSE filesystems** | File data may also live in a journal, another layer, or on a remote server | Overlay/tmpfs/ramfs/`data=journal` warn only and proceed. Network and FUSE mounts warn on their own, but they usually also trigger the blocking `device-unknown` finding (no identifiable backing block device), so in practice they exit 2 unless `--force-unsafe` is given. `--strict` turns warnings into exit 2 | Handle each copy; use device-level methods |
 > | **Snapshots, backups, swap, caches** | Other copies exist outside the file | **Cannot be detected**; no warning, no block | Handle each copy; full-disk encryption + key destruction |
 > | **Anything needing a compliance attestation** | Erado is best-effort and uncertified | Not detectable | A sanitization process per [NIST SP 800-88 Rev. 2](https://csrc.nist.gov/pubs/sp/800/88/r2/final) |
 >
-> Erado exits with code 2 on the *blocking* rows (flash, copy-on-write, unidentifiable storage) unless you pass `--force-unsafe`. Warn-only rows do not block, and undetectable copies are never reported.
+> Erado exits with code 2 on the *blocking* rows (flash, copy-on-write, unidentifiable storage) unless you pass `--force-unsafe`. Warn-only findings (overlay, tmpfs, ramfs, `data=journal`) do not block; network and FUSE mounts warn but usually also raise the blocking `device-unknown`, so they exit 2 unless `--force-unsafe` is given. `--strict` still rejects warning-level findings even with `--force-unsafe`. Undetectable copies are never reported.
 
 ## Install
 
