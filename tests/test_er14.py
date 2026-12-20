@@ -16,7 +16,7 @@ from erado.shredder import Scope, Shredder, StrictRefusal, crosses_boundary
 
 @pytest.fixture
 def hdd_storage(monkeypatch):
-    monkeypatch.setattr(cli, "analyze_path", lambda path: [])
+    monkeypatch.setattr(cli, "analyze_pinned", lambda pin: [])
 
 
 # ---------------------------------------------------------------- ER14-01
@@ -101,7 +101,7 @@ def test_walk_never_resolves_a_child_by_full_path(tmp_path, monkeypatch):
 
         monkeypatch.setattr(os, fn, spy)
     assert Shredder().shred_directory(str(tree), dod_passes()) == 0
-    full = [c for c in calls if os.sep in c[1] and not c[1].startswith("/proc/self/fd/")]
+    full = [c for c in calls if os.sep in c[1] and not c[1].startswith("/proc/self/fd")]
     assert all(c[2] is None for c in full)
     assert len(full) == 1 and full[0][1] == str(tmp_path)   # only the user-named root's parent
     assert all("/" not in c[1] for c in calls if c[2] is not None)
@@ -243,26 +243,21 @@ def test_path_swapped_before_chmod_leaves_decoy_alone(tmp_path):
     os.chmod(victim, 0o400)
     decoy = _decoy(tmp_path)
     moved = tmp_path / "moved"
-    real_open = Shredder._open
     n = []
 
-    def swap_first(self, name, rec, dir_fd=None, display=None):
-        if not n:  # the first open is the one that fails with EACCES and leads to the chmod
-            n.append(1)
-            os.rename(tmp_path / "victim", moved)
-            os.rename(decoy, tmp_path / "victim")
-            os.chmod(tmp_path / "victim", 0o400)  # decoy is now read-only too
-        return real_open(self, name, rec, dir_fd, display)
+    class Racy(Shredder):
+        def _hook(self, where, display):
+            if where == "premutate" and not n:   # after the pin, before the open that fails with EACCES
+                n.append(1)
+                os.rename(tmp_path / "victim", moved)
+                os.rename(decoy, tmp_path / "victim")
+                os.chmod(tmp_path / "victim", 0o400)  # decoy is now read-only too
 
-    Shredder._open, saved = swap_first, Shredder._open
-    try:
-        with pytest.raises(OSError):
-            Shredder().shred(str(victim), dod_passes())
-    finally:
-        Shredder._open = saved
+    with pytest.raises(OSError):
+        Racy().shred(str(victim), dod_passes())
     assert (tmp_path / "victim").read_bytes() == b"decoy data"
     assert stat.S_IMODE(os.lstat(tmp_path / "victim").st_mode) == 0o400  # never chmod'ed via the name
-    assert moved.read_bytes() == b"v" * 50  # the real file was never written
+    assert stat.S_IMODE(os.lstat(moved).st_mode) == 0o400                # pinned inode: restored
 
 
 def test_path_swapped_before_rename_is_refused(tmp_path):
@@ -273,12 +268,11 @@ def test_path_swapped_before_rename_is_refused(tmp_path):
     n = []
 
     class Racy(Shredder):
-        def _exists_at(self, dir_fd, name):   # runs between the identity check and the rename
-            if not n:
+        def _hook(self, where, display):   # runs before the identity check that precedes the rename
+            if where == "rename" and not n:
                 n.append(1)
                 os.rename(f, moved)
                 os.rename(decoy, f)
-            return super()._exists_at(dir_fd, name)
 
     with pytest.raises(OSError) as ei:
         Racy().shred(str(f), dod_passes())
@@ -312,12 +306,13 @@ def test_unlink_and_rename_are_dir_fd_relative(tmp_path, monkeypatch):
     f = tmp_path / "name"
     f.write_bytes(b"x")
     seen = []
-    ru, rr = os.unlink, os.rename
+    ru, rr = os.unlink, shredder._rename_noreplace
     monkeypatch.setattr(os, "unlink", lambda p, **k: (seen.append(("unlink", p, k)), ru(p, **k))[1])
-    monkeypatch.setattr(os, "rename", lambda a, b, **k: (seen.append(("rename", a, k)), rr(a, b, **k))[1])
+    monkeypatch.setattr(shredder, "_rename_noreplace",
+                        lambda d, a, b: (seen.append(("rename", a, {"dir_fd": d})), rr(d, a, b))[1])
     Shredder().shred(str(f), dod_passes())
     assert len(seen) == 4
-    assert all(isinstance(k.get("dir_fd", k.get("src_dir_fd")), int) and os.sep not in p for _, p, k in seen)
+    assert all(isinstance(k.get("dir_fd"), int) and os.sep not in p for _, p, k in seen)
 
 
 def test_interrupt_after_scrub_rename_restores_mode_on_random_name(tmp_path, monkeypatch):

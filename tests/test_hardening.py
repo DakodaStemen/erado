@@ -6,7 +6,7 @@ import types
 
 import pytest
 
-from erado import detect
+from erado import detect, shredder
 from erado.patterns import dod_passes
 from erado.shredder import Shredder
 
@@ -24,19 +24,26 @@ def test_character_device_is_refused_without_open(tmp_path, monkeypatch):
     """ER11-05: synthetic device stat; no real device is ever touched."""
     fake = tmp_path / "synthetic-chardev"
     fake.write_bytes(b"stand-in")
-    real_stat, real_open = os.stat, os.open
+    real_stat, real_fstat, real_open = os.stat, os.fstat, os.open
+    ino = fake.stat().st_ino
+    chr_stat = os.stat_result((stat.S_IFCHR | 0o666, ino, fake.stat().st_dev, 1, 0, 0, 0, 0, 0, 0))
 
     def fake_stat(p, *a, **k):
         if os.fspath(p) == "synthetic-chardev":
-            return os.stat_result((stat.S_IFCHR | 0o666, 1, 1, 1, 0, 0, 0, 0, 0, 0))
+            return chr_stat
         return real_stat(p, *a, **k)
 
-    def no_open(p, *a, **k):
-        if os.fspath(p) == "synthetic-chardev":
-            pytest.fail("open() attempted on a device node")
-        return real_open(p, *a, **k)
+    def fake_fstat(fd):
+        st = real_fstat(fd)
+        return chr_stat if st.st_ino == ino else st
+
+    def no_open(p, flags=0, *a, **k):
+        if os.fspath(p) == "synthetic-chardev" and not flags & os.O_PATH:
+            pytest.fail("I/O open() attempted on a device node")
+        return real_open(p, flags, *a, **k)
 
     monkeypatch.setattr(os, "stat", fake_stat)
+    monkeypatch.setattr(os, "fstat", fake_fstat)
     monkeypatch.setattr(os, "open", no_open)
     with pytest.raises(OSError, match="not a regular file"):
         Shredder().shred(str(fake), dod_passes())
@@ -161,11 +168,11 @@ def test_empty_at_lstat_but_data_at_open_is_overwritten(tmp_path, monkeypatch):
     f.write_bytes(b"")
     real_open = Shredder._open
 
-    def grow_then_open(self, name, rec, dir_fd=None, display=None):
-        wfd = os.open(name, os.O_WRONLY | os.O_TRUNC, dir_fd=dir_fd)  # same inode gains data after the stat
+    def grow_then_open(self, pin, rec, display=None):
+        wfd = os.open(f, os.O_WRONLY | os.O_TRUNC)  # same inode gains data after the stat
         os.write(wfd, b"secret" * 100)
         os.close(wfd)
-        return real_open(self, name, rec, dir_fd, display)
+        return real_open(self, pin, rec, display)
 
     writes = []
     real_pwrite = os.pwrite
@@ -209,17 +216,15 @@ def test_file_swapped_after_lstat_is_not_written(tmp_path, monkeypatch):
     victim.write_bytes(b"precious")
     other = tmp_path / "other"
     other.write_bytes(b"precious")
-    real_open = Shredder._open
+    class Racy(Shredder):
+        def _hook(self, where, display):
+            if where == "premutate":     # after the pin: a different inode now has the name
+                os.unlink(victim)
+                os.rename(other, victim)
 
-    def swap_then_open(self, name, rec, dir_fd=None, display=None):
-        os.unlink(name, dir_fd=dir_fd)
-        os.rename(other, name, dst_dir_fd=dir_fd)  # a different inode now has the name
-        return real_open(self, name, rec, dir_fd, display)
-
-    monkeypatch.setattr(Shredder, "_open", swap_then_open)
-    with pytest.raises(OSError, match="changed while opening"):
-        Shredder().shred(str(victim), dod_passes())
-    assert victim.read_bytes() == b"precious"
+    with pytest.raises(OSError, match="replaced after shredding"):
+        Racy().shred(str(victim), dod_passes())
+    assert victim.read_bytes() == b"precious"   # the swapped-in file is neither written nor removed
 
 
 def test_file_replaced_before_unlink_is_left_alone(tmp_path):
@@ -254,16 +259,16 @@ def test_failed_shred_restores_readonly_mode_and_keeps_file(tmp_path, monkeypatc
 def test_scrub_rename_failure_still_unlinks_current_name(tmp_path, monkeypatch):
     f = tmp_path / "name"
     f.write_bytes(b"x" * 10)
-    real = os.rename
+    real = shredder._rename_noreplace
     calls = []
 
-    def flaky(a, b, **kw):
+    def flaky(d, a, b):
         calls.append(a)
         if len(calls) == 2:
             raise OSError(errno.EIO, "injected")
-        return real(a, b, **kw)
+        return real(d, a, b)
 
-    monkeypatch.setattr(os, "rename", flaky)
+    monkeypatch.setattr(shredder, "_rename_noreplace", flaky)
     sh = Shredder()
     sh.shred(str(f), dod_passes())
     assert os.listdir(tmp_path) == []  # no orphan under an intermediate random name
@@ -325,29 +330,33 @@ def test_direct_reopen_drops_nofollow_only_on_procfs_link(tmp_path, monkeypatch)
     f = tmp_path / "f"
     f.write_bytes(b"x" * 8192)
     seen = {}
+    procs = []
     real_open = os.open
 
     def spy(p, flags, *a, **k):
         seen[os.fspath(p)] = flags
+        if os.fspath(p).startswith("/proc/self/fd/"):
+            procs.append(flags)
         return real_open(p, flags, *a, **k)
 
     monkeypatch.setattr(os, "open", spy)
     s = Shredder(io_mode="direct")
     rec = {}
+    pin = os.open(str(f), os.O_PATH | os.O_NOFOLLOW)
     try:
-        fd = s._open(str(f), rec)
+        fd = s._open(pin, rec)
     except OSError:
+        os.close(pin)
         pytest.skip("filesystem refused open")
     try:
-        assert seen[str(f)] & os.O_NOFOLLOW
-        proc = [k for k in seen if k.startswith("/proc/self/fd/")]
-        assert len(proc) == 1
-        assert not seen[proc[0]] & os.O_NOFOLLOW
-        assert seen[proc[0]] & os.O_DIRECT
+        assert len(procs) == 2 and all(not fl & os.O_NOFOLLOW for fl in procs)
+        assert procs[1] & os.O_DIRECT
+        assert str(f) in seen and seen[str(f)] & os.O_PATH   # the name is only ever O_PATH-opened
     finally:
         if s._dfd is not None:
             os.close(s._dfd)
         os.close(fd)
+        os.close(pin)
 
 
 @pytest.mark.skipif(not hasattr(os, "O_DIRECT"), reason="needs O_DIRECT")
@@ -361,10 +370,12 @@ def test_direct_io_actually_selected_when_filesystem_supports_it(tmp_path):
         pytest.skip("tmp filesystem does not support O_DIRECT")
     s = Shredder(io_mode="direct")
     rec = {}
-    fd = s._open(str(f), rec)
+    pin = os.open(str(f), os.O_PATH | os.O_NOFOLLOW)
+    fd = s._open(pin, rec)
     try:
         assert s._dfd is not None
         assert rec["io"].startswith("O_DIRECT")
     finally:
         os.close(s._dfd)
         os.close(fd)
+        os.close(pin)

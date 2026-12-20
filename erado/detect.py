@@ -42,6 +42,7 @@ class Mount:
     fstype: str
     source: str
     options: str
+    mnt_id: int | None = None
 
 
 _OCTAL = re.compile(r"\\([0-7]{3})")
@@ -63,7 +64,11 @@ def parse_mountinfo(text: str) -> list[Mount]:
             continue
         mp = _unescape(lf[4])
         opts = lf[5] + "," + (rf[2] if len(rf) > 2 else "")
-        mounts.append(Mount(mp, rf[0], rf[1], opts))
+        try:
+            mid = int(lf[0])
+        except ValueError:
+            mid = None
+        mounts.append(Mount(mp, rf[0], rf[1], opts, mid))
     return mounts
 
 
@@ -151,6 +156,42 @@ def analyze_fs(fstype: str, options: str) -> list[Finding]:
     return f
 
 
+def analyze_pinned(target, mountinfo: str | None = None, sysfs: str = "/sys") -> list[Finding]:
+    """Findings for the storage behind an already pinned target (an object
+    with `storage_fd` and `storage_mnt`, see shredder.Target). Nothing here
+    resolves a pathname: the device comes from fstat on the descriptor and the
+    filesystem from the mountinfo entry with the descriptor's mount id, so the
+    answer is about the object erado will mutate, not about whatever the name
+    leads to now."""
+    if not os.path.exists("/proc/self/mountinfo") and mountinfo is None:
+        return [Finding("info", "unsupported", "storage detection is Linux-only; no checks run")]
+    text = mountinfo if mountinfo is not None else _read("/proc/self/mountinfo") or ""
+    mnt = target.storage_mnt
+    m = next((x for x in parse_mountinfo(text) if mnt is not None and x.mnt_id == mnt), None)
+    if m is None:
+        return [Finding("info", "unknown-fs", "could not determine filesystem")]
+    findings = analyze_fs(m.fstype, m.options)
+    try:
+        traits = block_device_traits(os.fstat(target.storage_fd).st_dev, sysfs)
+    except OSError:
+        traits = {"rotational": None, "discard": None}
+    return findings + _device_findings(m, traits)
+
+
+def _device_findings(m, traits):
+    out = []
+    if traits["rotational"] is False:
+        msg = ("backing device is flash (SSD/NVMe): wear-levelling remaps writes, so old cells "
+               "can survive an overwrite.")
+        if traits["discard"]:
+            msg += " TRIM/discard is supported - run `fstrim` after deleting, but TRIM is not a secure erase."
+        out.append(Finding("warn", "ssd", msg))
+    elif traits["rotational"] is None and m.fstype not in VOLATILE_OR_LAYERED:
+        out.append(Finding("info", "device-unknown",
+            "could not identify the backing block device (SSD/TRIM status unknown)."))
+    return out
+
+
 def analyze_path(path: str, mountinfo: str | None = None, sysfs: str = "/sys") -> list[Finding]:
     """Findings for the storage that holds `path` (an existing file or dir)."""
     findings: list[Finding] = []
@@ -166,13 +207,4 @@ def analyze_path(path: str, mountinfo: str | None = None, sysfs: str = "/sys") -
         traits = block_device_traits(os.stat(target).st_dev, sysfs)
     except OSError:
         traits = {"rotational": None, "discard": None}
-    if traits["rotational"] is False:
-        msg = ("backing device is flash (SSD/NVMe): wear-levelling remaps writes, so old cells "
-               "can survive an overwrite.")
-        if traits["discard"]:
-            msg += " TRIM/discard is supported - run `fstrim` after deleting, but TRIM is not a secure erase."
-        findings.append(Finding("warn", "ssd", msg))
-    elif traits["rotational"] is None and m.fstype not in VOLATILE_OR_LAYERED:
-        findings.append(Finding("info", "device-unknown",
-            "could not identify the backing block device (SSD/TRIM status unknown)."))
-    return findings
+    return findings + _device_findings(m, traits)

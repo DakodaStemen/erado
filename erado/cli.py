@@ -7,10 +7,10 @@ import stat
 import sys
 
 from erado import __version__
-from erado.detect import analyze_path, blocking
+from erado.detect import analyze_pinned, blocking
 from erado.patterns import LEGACY_METHODS, METHODS, random_passes
 from erado.progress import Progress
-from erado.shredder import IO_MODES, Shredder, StrictRefusal
+from erado.shredder import IO_MODES, Shredder, StrictRefusal, Target, TargetChanged
 
 EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_INTERRUPTED = 0, 1, 2, 130
 
@@ -21,8 +21,9 @@ by default (override: --force-unsafe). `erado advise PATH|DEVICE` prints the
 whole-device commands that do work (nvme sanitize, hdparm --security-erase,
 blkdiscard -s, cryptsetup luksErase). Nothing is executed.
 
-exit codes: 0 ok | 1 failure (incl. read-back mismatch) | 2 refused by storage
-policy or --strict | 130 interrupted
+exit codes: 0 ok | 1 failure (incl. read-back mismatch, failed permission
+restore) | 2 refused by storage policy or --strict (also: a strict warning
+that only arose after files were modified) | 130 interrupted
 """
 
 NOTE = ("A read-back check confirms what the OS/device returned. It is not evidence "
@@ -63,8 +64,11 @@ def build_parser():
     p.add_argument("--strict", action="store_true",
                    help="treat any warning as failure: every warning-level condition "
                         "(storage findings, multi-link files) is looked for BEFORE anything "
-                        "is modified; a target with one is not shredded and the exit code is 2 "
-                        "(wins over --force-unsafe)")
+                        "is modified; a target with one, or whose scan cannot be completed, "
+                        "is not shredded and the exit code is 2 (wins over --force-unsafe). "
+                        "A warning that can only arise mid-run (a failed name-scrub rename) "
+                        "still gives exit 2, AFTER the files were modified; the report lists "
+                        "the partial outcome")
     p.add_argument("--cross-mounts", action="store_true",
                    help="with -r, also descend into other mounts (default: any mount "
                         "boundary, bind mounts on the same device included, is refused)")
@@ -123,37 +127,38 @@ def main(argv=None) -> int:
     errors = refused = 0
     results = []
     rc = None
+    pin = None
 
     try:
         for target in args.files:
             res = {"target": target, "status": "failed", "findings": []}
             results.append(res)
-            if not os.path.exists(target) and not os.path.islink(target):
-                print(f"erado: {target}: no such file or directory", file=sys.stderr)
-                res["error"] = "no such file or directory"
+            if pin is not None:
+                pin.close()
+                pin = None
+            # Resolve the target ONCE. Storage policy, preflight and mutation
+            # all work from this pin (O_PATH|O_NOFOLLOW, identity, mount id).
+            try:
+                pin = Target(target)
+            except OSError as exc:
+                why = ("no such file or directory" if isinstance(exc, FileNotFoundError)
+                       else exc.strerror or str(exc))
+                print(f"erado: {target}: {why}", file=sys.stderr)
+                res["error"] = why
                 errors += 1
                 continue
-
+            is_dir = stat.S_ISDIR(pin.st.st_mode)
             # A trailing slash must never turn a symlink into the directory it
             # points at, nor a file into something shreddable.
-            stripped = target.rstrip("/") or "/"
-            try:
-                lst = os.lstat(stripped)
-            except OSError as exc:
-                print(f"erado: {target}: {exc.strerror}", file=sys.stderr)
-                res["error"] = exc.strerror
-                errors += 1
-                continue
-            is_dir = stat.S_ISDIR(lst.st_mode)
-            if stripped != target and not is_dir:
+            if target.rstrip("/") != target and not is_dir:
                 why = ("is a symlink; refusing to follow it through a trailing slash"
-                       if stat.S_ISLNK(lst.st_mode) else "is not a directory")
+                       if stat.S_ISLNK(pin.st.st_mode) else "is not a directory")
                 print(f"erado: {target}: {why}", file=sys.stderr)
                 res["error"] = why
                 errors += 1
                 continue
 
-            findings = analyze_path(target)
+            findings = analyze_pinned(pin)
             res["findings"] = [_finding_dict(f) for f in findings]
             blockers = blocking(findings)
             warns = [f for f in findings if f.level == "warn"]
@@ -179,14 +184,18 @@ def main(argv=None) -> int:
                 # mutation (a recursive run would otherwise shred the files
                 # before the one with a warning).
                 try:
-                    pre = shredder.preflight(target, recursive=args.recursive and is_dir)
-                except OSError:
-                    pre = []  # the real run reports the error
-                if pre:
+                    pre, scan_errors = shredder.preflight(pin, recursive=args.recursive and is_dir)
+                except OSError as exc:
+                    pre, scan_errors = [], [f"{target}: {exc}"]
+                if pre or scan_errors:
                     res["status"] = "refused"
+                    res["scan_errors"] = scan_errors
                     refused += 1
                     for msg in pre:
                         print(f"erado: --strict: {msg}", file=sys.stderr)
+                    for msg in scan_errors:
+                        print(f"erado: --strict: scan incomplete, refusing before any change: {msg}",
+                              file=sys.stderr)
                     continue
             if not args.quiet:
                 for f in findings:
@@ -206,14 +215,19 @@ def main(argv=None) -> int:
                         continue
                     if args.verbose:
                         print(f"shredding directory: {target}")
-                    n = shredder.shred_directory(target, passes)
+                    n = shredder.shred_directory(target, passes, target=pin)
                     errors += n
                     res["status"] = "dry-run" if args.dry_run else ("shredded" if n == 0 else "failed")
                 else:
                     if args.verbose:
                         print(f"shredding: {target}")
-                    shredder.shred(target, passes)
+                    shredder.shred(target, passes, target=pin)
                     res["status"] = shredder.records[-1]["status"]
+            except TargetChanged as exc:
+                res["status"] = "refused"
+                res["error"] = str(exc)
+                refused += 1
+                print(f"erado: {target}: {exc}", file=sys.stderr)
             except StrictRefusal as exc:
                 res["status"] = "refused"
                 refused += 1
@@ -234,6 +248,8 @@ def main(argv=None) -> int:
             finally:
                 res["files"] = shredder.records[first:]
     finally:
+        if pin is not None:
+            pin.close()
         if args.report:
             report = {
                 "tool": "erado",
@@ -248,7 +264,9 @@ def main(argv=None) -> int:
                             "force_unsafe": args.force_unsafe, "strict": args.strict},
                 "results": results,
                 "summary": {"targets": len(results), "refused": refused, "errors": errors,
-                            "engine_warnings": shredder.warnings},
+                            "engine_warnings": shredder.warnings,
+                            "permission_restore_failures": shredder.restore_failures,
+                            "strict_failed_after_mutation": bool(args.strict and shredder.warnings)},
                 "note": NOTE,
             }
             try:
@@ -260,10 +278,16 @@ def main(argv=None) -> int:
     if rc is not None:
         return rc
     if args.strict and (shredder.warnings or shredder.strict_refusals):
-        print("erado: --strict: warnings were raised during shredding", file=sys.stderr)
+        print("erado: --strict: warnings were raised during shredding; files may "
+              "already have been modified (see the report for the partial outcome)",
+              file=sys.stderr)
         return EXIT_REFUSED
     if refused:
         return EXIT_REFUSED
+    if shredder.restore_failures:
+        print(f"erado: error: {shredder.restore_failures} permission restore(s) failed; "
+              "mode is not guaranteed to be back as it was", file=sys.stderr)
+        return EXIT_FAIL
     return EXIT_OK if errors == 0 else EXIT_FAIL
 
 

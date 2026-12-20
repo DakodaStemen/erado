@@ -11,7 +11,7 @@ def _f(level, code, msg="x"):
 
 
 def _patch(monkeypatch, findings):
-    monkeypatch.setattr(cli, "analyze_path", lambda path: list(findings))
+    monkeypatch.setattr(cli, "analyze_pinned", lambda pin: list(findings))
 
 
 @pytest.mark.parametrize("code", ["ssd", "cow", "layered", "network", "unknown-fs", "device-unknown", "unsupported"])
