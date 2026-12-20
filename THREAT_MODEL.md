@@ -66,12 +66,16 @@ while the old copy remains. The JSON report says so in its `note` field.
   where unsupported; it does not change the device-level limits above. The
   `O_DIRECT` descriptor is reopened from the validated one (`/proc/self/fd`) and
   checked for the same device+inode.
-- Recursive mode checks the storage of the top-level target only. It does not
-  scan other filesystems (pruned before descent) and refuses files on another
-  device before any write (reported as failures). The walk is path-based,
-  so a local attacker who can rename directories during the run can still race
-  it; the tool narrows that window (device+inode checks per file, real-path check
-  per directory) but does not close it.
+- Recursive mode checks the storage of the top-level target only. The walk is
+  anchored to directory file descriptors (root opened `O_DIRECTORY|O_NOFOLLOW`,
+  children stat'ed, opened, renamed and unlinked relative to the parent
+  descriptor), so an ancestor swapped mid-run cannot redirect an operation. Any
+  mount boundary, same-device bind mounts included, is refused by mount id
+  (reported as failures) unless `--cross-mounts` is given. Remaining race: no
+  kernel call unlinks "only if this inode", so a local attacker with write
+  access to a directory can swap an entry in the instant between the final
+  device+inode re-check and the unlink; the swapped-in entry can be removed,
+  but never written or followed.
 - Only regular files are overwritten; device nodes, FIFOs and sockets are refused.
 - Reflinked/deduplicated extents (shared by another file on xfs or ext4) and
   filesystem snapshots are not detected; overwriting in place may leave the other

@@ -6,6 +6,10 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ### Security
 
+- 2026-12-20: Recursive mode is fd-anchored: the root is opened `O_DIRECTORY|O_NOFOLLOW` (a symlink root, including `link/`, is refused) and every stat, open, rename and unlink is relative to a directory descriptor, so swapping an ancestor mid-walk cannot redirect an operation (ER14-01).
+- 2026-12-20: Recursive mode refuses to cross any mount boundary by mount id (`statx` `STATX_MNT_ID`, `/proc/self/fdinfo` fallback), including same-device bind mounts; `--cross-mounts` opts in (ER14-02).
+- 2026-12-20: chmod and its restore use the validated descriptor (`fchmod`); rename and unlink are `renameat`/`unlinkat`-style and re-check device+inode right before each call (ER14-03, ER14-05).
+- 2026-12-20: `--strict` looks for multi-link files (and other detectable warnings) before touching anything and refuses the whole target; previously the file was overwritten and unlinked, then exit 2 (ER14-04).
 - 2026-12-07: Only regular files are overwritten. Device nodes, FIFOs and sockets are refused; previously `erado /dev/sdX` would have written to the device.
 - 2026-12-07: Re-check device+inode after open and before unlink; a file swapped for another (or a symlink) after the first stat is no longer written or removed. Size is taken from the opened descriptor.
 - 2026-12-07: A failed rename during name scrubbing no longer leaves the file behind under an intermediate random name; the entry is unlinked under its current name.
@@ -32,7 +36,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ### Changed (behaviour)
 
-- **Fail-closed by default:** guttman now refuses (exit 2) on SSD/NVMe,
+- **Fail-closed by default:** erado now refuses (exit 2) on SSD/NVMe,
   copy-on-write filesystems (btrfs, ZFS, bcachefs, f2fs, nilfs2) and storage it
   cannot identify. Override with `--force-unsafe`. `-q` does not hide refusals.
 - `--strict`: any warning becomes a failure (exit 2) and nothing is shredded for
@@ -49,7 +53,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versioning: [S
 
 ### Added
 
-- `guttman advise PATH|DEVICE`: prints (never runs) `nvme sanitize`,
+- `erado advise PATH|DEVICE`: prints (never runs) `nvme sanitize`,
   `hdparm --security-erase`, `blkdiscard -s`, `cryptsetup luksErase` with an
   SP 800-88 Clear/Purge mapping.
 - `--report FILE|-`: JSON report (per-file status, bytes, read-back flag, I/O mode, findings).

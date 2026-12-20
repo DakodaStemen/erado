@@ -67,7 +67,8 @@ $ echo $?
 | `--readback` | read-back check after every pass (alias: `--verify`, deprecated name) |
 | `-n`, `--dry-run` | report plan, warnings, refusals; modify nothing (exit 2 if it would refuse) |
 | `--force-unsafe` | proceed on SSD/NVMe/CoW/unidentified storage |
-| `--strict` | any warning is a failure: exit 2, nothing shredded for that target (wins over `--force-unsafe`) |
+| `--strict` | any warning is a failure: exit 2. Storage findings and multi-link files are looked for before anything is modified; a target with one is not touched (wins over `--force-unsafe`). A warning that can only arise mid-run (a failed name-scrub rename) still yields exit 2 afterwards |
+| `--cross-mounts` | with `-r`, descend into other mounts. Default: any mount boundary, bind mounts on the same device included, is refused |
 | `--report FILE` | JSON report (`-` = stdout) |
 | `--io {buffered,sync,direct}` | `sync` = `O_SYNC` (default); `direct` = `O_DIRECT`+`O_SYNC` for aligned I/O, falls back with a note. The `O_DIRECT` descriptor is opened via `/proc/self/fd` from the already-validated descriptor and checked to be the same device+inode and a regular file; otherwise nothing is written |
 | `--no-scrub-names` | keep the original name at unlink time |
@@ -142,14 +143,14 @@ With `--readback`, after each pass the file is `fsync`ed, its page cache is drop
 ## Behaviour notes
 
 - **Symlinks** are removed, never followed.
-- **Only regular files** are overwritten. Device nodes, FIFOs and sockets are refused with an error (never opened for writing). The path is re-checked against the opened file (device + inode) before writing and again before unlink; if it was swapped meanwhile, nothing is written or unlinked.
-- **Hard links:** all names see the overwritten data; warns (fails under `--strict`).
+- **Only regular files** are overwritten. Device nodes, FIFOs and sockets are refused with an error (never opened for writing). The entry is re-checked against the opened file (device + inode) after the open and before every rename and unlink, all relative to the parent directory descriptor. If the entry was swapped, the post-open `fstat` prevents any write and the re-check prevents the unlink, but neither can prevent the `open` itself (opening a swapped-in device node or FIFO can have side effects).
+- **Hard links:** all names see the overwritten data; warns. Under `--strict` the target is refused before any change (exit 2).
 - **Sparse files:** only allocated extents are overwritten, via `SEEK_DATA`/`SEEK_HOLE`.
 - **File names** are renamed to random names (3 rounds) before unlink. Old names can persist in journals.
 - **Read-only files** are made owner-writable, then shredded.
 - **Interrupted shreds** leave indeterminate content; do not treat as deleted.
-- **Recursive mode** checks the storage of the top-level path only. It does not scan directories on other filesystems (pruned before descent, counted as failures) and refuses any file whose device differs from the top-level path's (checked before opening and on the opened descriptor). The walk is path-based: it skips a directory whose real location moved outside the tree, which narrows but does not eliminate a race with a hostile local process that can rename directories under you.
-- **Failure keeps the file.** After any error the file is not unlinked and its original permissions are restored (under its current name if the name was already scrubbed); its content may be partly overwritten.
+- **Recursive mode** checks the storage of the top-level path only. The walk is anchored to directory file descriptors: the root is opened `O_DIRECTORY|O_NOFOLLOW` (a symlink root, with or without a trailing slash, is refused) and every child is stat'ed, opened, renamed and unlinked relative to its parent descriptor, never by full pathname. Swapping an ancestor for a symlink mid-run cannot redirect anything outside the tree. It refuses to cross any mount boundary, judged by mount id, so same-device bind mounts are not entered either (counted as failures; `--cross-mounts` opts in). Remaining race: the user-named path is resolved once, and there is no kernel call for "unlink only if this inode", so a hostile process with write access to a directory can still win the instant between the final re-check and the unlink; it can then cause the swapped-in entry to be removed, never to be written or followed.
+- **Failure keeps the file.** After any error the file is not unlinked and its original permissions are restored through the validated descriptor (so it holds even if the name was already scrubbed or an interrupt lands mid-way); its content may be partly overwritten.
 
 Details and limits: [THREAT_MODEL.md](THREAT_MODEL.md) (adversary tiers, media matrix).
 
