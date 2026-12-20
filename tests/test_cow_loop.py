@@ -11,9 +11,9 @@ import subprocess
 
 import pytest
 
-from guttman import cli
-from guttman.patterns import dod_passes
-from guttman.shredder import Shredder
+from erado import cli
+from erado.patterns import dod_passes
+from erado.shredder import Shredder
 
 MARKER_LEN = 256 * 1024
 
@@ -102,7 +102,7 @@ def test_control_ext4_overwrite_destroys_old_bytes(loopfs):
 
 
 def test_btrfs_copy_on_write_keeps_old_bytes_after_shred(loopfs):
-    """The limitation guttman refuses by default: on btrfs the old extent is
+    """The limitation erado refuses by default: on btrfs the old extent is
     freed, not overwritten, so the 'shredded' data is still in the image."""
     mnt, img = loopfs("btrfs")
     marker = _shred_marker(mnt)

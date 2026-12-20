@@ -1,7 +1,7 @@
 name: Publish to PyPI
 
 # PyPI Trusted Publishing (OIDC): no API token is stored in the repo.
-# One-time setup on pypi.org (project "guttman" -> Publishing): add a trusted
+# One-time setup on pypi.org (project "erado" -> Publishing): add a trusted
 # publisher for owner DakodaStemen, repo erado, workflow publish.yml,
 # environment "pypi". Then create a GitHub Release to trigger this.
 # This workflow has NOT been run.
@@ -41,7 +41,7 @@ jobs:
     timeout-minutes: 15
     environment:
       name: pypi
-      url: https://pypi.org/p/guttman
+      url: https://pypi.org/p/erado
     permissions:
       id-token: write   # required for trusted publishing
     steps:

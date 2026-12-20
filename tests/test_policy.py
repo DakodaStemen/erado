@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from guttman import cli, detect
+from erado import cli, detect
 
 
 def _f(level, code, msg="x"):
@@ -92,7 +92,7 @@ def test_report_json(tmp_path, monkeypatch):
     rep = tmp_path / "rep.json"
     assert cli.main(["-q", "--readback", "--report", str(rep), str(f)]) == 0
     r = json.loads(rep.read_text())
-    assert r["tool"] == "guttman" and r["method"] == "dod" and r["passes"] == 3
+    assert r["tool"] == "erado" and r["method"] == "dod" and r["passes"] == 3
     res = r["results"][0]
     assert res["status"] == "shredded"
     fr = res["files"][0]

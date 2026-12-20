@@ -3,8 +3,8 @@ import os
 
 import pytest
 
-from guttman.patterns import dod_passes
-from guttman.shredder import Shredder
+from erado.patterns import dod_passes
+from erado.shredder import Shredder
 
 
 def test_name_scrub_renames_before_unlink(tmp_path, monkeypatch):

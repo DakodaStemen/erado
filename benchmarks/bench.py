@@ -12,8 +12,8 @@ import statistics
 import tempfile
 import time
 
-from guttman.patterns import dod_passes, gutmann_passes, random_passes
-from guttman.shredder import Shredder
+from erado.patterns import dod_passes, gutmann_passes, random_passes
+from erado.shredder import Shredder
 
 METHODS = [
     ("dod", dod_passes),

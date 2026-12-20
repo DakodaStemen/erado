@@ -1,5 +1,5 @@
 import sys
 
-from guttman.cli import main
+from erado.cli import main
 
 sys.exit(main())

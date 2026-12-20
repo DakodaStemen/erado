@@ -2,8 +2,8 @@ import os
 import tempfile
 
 
-from guttman.patterns import RANDOM, _tile, dod_passes, gutmann_passes, random_passes
-from guttman.shredder import Shredder
+from erado.patterns import RANDOM, _tile, dod_passes, gutmann_passes, random_passes
+from erado.shredder import Shredder
 
 
 # --- pattern tests ---
