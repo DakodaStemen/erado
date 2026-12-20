@@ -212,19 +212,68 @@ def test_permission_restored_on_scrubbed_name_when_unlink_fails(tmp_path, monkey
 
 
 def test_file_swapped_after_lstat_is_not_written(tmp_path, monkeypatch):
+    """ER14-01: a different inode under the name after the pin is refused BEFORE any write."""
     victim = tmp_path / "victim"
-    victim.write_bytes(b"precious")
+    victim.write_bytes(b"original")
     other = tmp_path / "other"
-    other.write_bytes(b"precious")
+    other.write_bytes(b"swapped-in")
+    kept = tmp_path / "kept"
+
     class Racy(Shredder):
         def _hook(self, where, display):
             if where == "premutate":     # after the pin: a different inode now has the name
-                os.unlink(victim)
+                os.rename(victim, kept)  # keep the original inode alive and inspectable
                 os.rename(other, victim)
 
-    with pytest.raises(OSError, match="replaced after shredding"):
+    monkeypatch.setattr(os, "pwrite", lambda *a: pytest.fail("write attempted"))
+    with pytest.raises(shredder.TargetChanged, match="replaced before the first write"):
         Racy().shred(str(victim), dod_passes())
-    assert victim.read_bytes() == b"precious"   # the swapped-in file is neither written nor removed
+    assert kept.read_bytes() == b"original"      # the approved inode was never written
+    assert victim.read_bytes() == b"swapped-in"  # the swapped-in file is neither written nor removed
+
+
+def test_same_inode_mount_id_change_is_refused_before_write(tmp_path, monkeypatch):
+    """ER14-01: same dev/ino but the named entry now sits on another mount."""
+    f = tmp_path / "f"
+    f.write_bytes(b"original")
+    real_mount_id = shredder.mount_id
+    state = {"moved": False}
+
+    class Racy(Shredder):
+        def _hook(self, where, display):
+            if where == "premutate":
+                state["moved"] = True    # a mount appears over the entry's directory
+
+    def fake_mount_id(fd, name=None):
+        mid = real_mount_id(fd, name)
+        return mid + 1 if state["moved"] and name is not None else mid
+
+    monkeypatch.setattr(shredder, "mount_id", fake_mount_id)
+    monkeypatch.setattr(os, "pwrite", lambda *a: pytest.fail("write attempted"))
+    pin = shredder.Target(str(f))
+    try:
+        if pin.mnt is None:
+            pytest.skip("mount id unavailable here")
+        with pytest.raises(shredder.TargetChanged, match="different mount"):
+            Racy().shred(str(f), dod_passes(), target=pin)
+    finally:
+        pin.close()
+    assert f.read_bytes() == b"original"
+
+
+def test_single_file_mutation_reuses_the_approved_pin(tmp_path, monkeypatch):
+    """ER14-01: no second O_PATH pin is taken for the I/O reopen."""
+    f = tmp_path / "f"
+    f.write_bytes(b"x" * 100)
+    pin = shredder.Target(str(f))
+    pins = []
+    real_pin = Shredder._pin
+    monkeypatch.setattr(Shredder, "_pin", staticmethod(lambda *a: (pins.append(a), real_pin(*a))[1]))
+    try:
+        Shredder().shred(str(f), dod_passes(), target=pin)
+    finally:
+        pin.close()
+    assert pins == [] and not f.exists()
 
 
 def test_file_replaced_before_unlink_is_left_alone(tmp_path):

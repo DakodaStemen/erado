@@ -351,7 +351,8 @@ class Shredder:
                 target = own = Target(path)
             self._hook("start", path)
             target.verify()
-            self._shred(target.pfd, target.name, path, passes, rec, scope, expect=target.ident)
+            self._shred(target.pfd, target.name, path, passes, rec, scope, expect=target.ident,
+                        target=target)
         except BaseException as exc:
             rec["status"] = "failed"
             rec["error"] = f"{type(exc).__name__}: {exc}"
@@ -371,7 +372,7 @@ class Shredder:
             rec["error"] = f"{type(exc).__name__}: {exc}"
             raise
 
-    def _shred(self, dir_fd, name, path, passes, rec, scope, expect=None):
+    def _shred(self, dir_fd, name, path, passes, rec, scope, expect=None, target=None):
         st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
         if expect is not None and _ident(st) != expect:
             raise TargetChanged(f"{path} was replaced after it was checked; refusing")
@@ -418,7 +419,7 @@ class Shredder:
                 f"{' (sparse: holes are skipped)' if rec['sparse'] else ''}"
             )
             return
-        self._shred_regular(dir_fd, name, path, passes, rec, st, scope)
+        self._shred_regular(dir_fd, name, path, passes, rec, st, scope, target=target)
 
     # --- descriptor-bound helpers ---------------------------------------
     @staticmethod
@@ -450,20 +451,52 @@ class Shredder:
                 or stat.S_IFMT(now.st_mode) != stat.S_IFMT(st.st_mode)):
             raise OSError(errno.ESTALE, f"{display} was replaced after shredding; left in place")
 
-    def _shred_regular(self, dir_fd, name, path, passes, rec, st, scope=None):
+    @staticmethod
+    def _verify_entry(dir_fd, name, ident, mnt, display):
+        """Refuse unless the CURRENT named entry (fstatat, no follow) still has
+        the pinned dev/ino/type and, when known, the pinned mount id (statx on
+        the entry relative to dir_fd, not on a held descriptor)."""
+        try:
+            now = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError as exc:
+            raise TargetChanged(f"{display} vanished or changed before the first write: "
+                                f"{exc.strerror}; refusing") from exc
+        if _ident(now) != ident:
+            raise TargetChanged(f"{display} was replaced before the first write; refusing")
+        if mnt is not None:
+            try:
+                cur = mount_id(dir_fd, name)
+            except OSError as exc:
+                raise TargetChanged(f"{display}: cannot confirm its mount before the first "
+                                    f"write: {exc.strerror}; refusing") from exc
+            if cur != mnt:
+                raise TargetChanged(f"{display} is on a different mount than when it was "
+                                    "approved; refusing before any write")
+
+    def _shred_regular(self, dir_fd, name, path, passes, rec, st, scope=None, target=None):
+        """`target`: the policy-approved Target pin. Its descriptor is used for
+        every I/O reopen (no second pin; the caller owns and closes it). Without
+        one (directory walk) the entry is pinned here, once."""
         if self.progress:
             self.progress.start_file(path)
         ok = False
         pin = None
+        own_pin = target is None
+        want_mnt = target.mnt if target is not None else None
         restore_mode = None
         fd = None
         try:
-            pin = self._pin(dir_fd, name)
+            if target is not None:
+                pin = target.fd
+            else:
+                pin = self._pin(dir_fd, name)
+                want_mnt = Target._mount(pin)
             pst = os.fstat(pin)
             if not stat.S_ISREG(pst.st_mode) or (pst.st_dev, pst.st_ino) != (st.st_dev, st.st_ino):
                 raise OSError(errno.ESTALE, f"{path} changed while opening; refusing")
             self._check_boundary(scope, pst, path, fd=pin)
             self._hook("premutate", path)
+            self._verify_entry(dir_fd, name, _ident(st), want_mnt, path)
             # Re-read on the pinned inode right before chmod/overwrite: links
             # added since the preflight are seen here. (Preflight is a scan,
             # not a snapshot; this is the last look before the first change.)
@@ -488,14 +521,14 @@ class Shredder:
         except OSError as exc:
             print(f"erado: cannot open {path}: {exc}", file=sys.stderr)
             self._restore(pin, restore_mode, rec)
-            if pin is not None:
+            if pin is not None and own_pin:
                 os.close(pin)
             if self.progress:
                 self.progress.finish_file(path, False)
             raise
         except BaseException:
             self._restore(pin, restore_mode, rec)
-            if pin is not None:
+            if pin is not None and own_pin:
                 os.close(pin)
             raise
 
@@ -507,6 +540,9 @@ class Shredder:
                 if not stat.S_ISREG(fst.st_mode) or (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
                     raise OSError(errno.ESTALE, f"{path} changed while opening; refusing")
                 self._check_boundary(scope, fst, path, fd=fd)
+                # Last look before the first byte is written (chmod/open happened
+                # since the previous check): same name -> same inode, same mount.
+                self._verify_entry(dir_fd, name, _ident(st), want_mnt, path)
                 size = fst.st_size  # the size now, not the size at stat time
                 rec["size"] = size
                 if size == 0:
@@ -550,7 +586,8 @@ class Shredder:
             # read-only file writable under its random name. After a
             # successful unlink this also fixes any surviving hard links.
             self._restore(pin, restore_mode, rec)
-            os.close(pin)
+            if own_pin:
+                os.close(pin)
 
     def _restore(self, pin, mode, rec=None):
         """Attempted, not guaranteed. A failure is counted (exit status 1) and
@@ -848,20 +885,53 @@ class Shredder:
                 st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
                 if stat.S_ISDIR(st.st_mode):
                     self._check_boundary(scope, st, child, dir_fd=dfd, name=name)
+                    # Read-only scan: the child is opened by name with
+                    # O_DIRECTORY|O_NOFOLLOW and its identity re-checked. A
+                    # swap here can only misdirect this scan; mutation re-checks
+                    # every entry against its own pin (documented residual).
                     sub = os.open(name, DIR_FLAGS, dir_fd=dfd)
                     try:
                         self._preflight_dir(sub, child, scope, warnings, errors)
                     finally:
                         os.close(sub)
-                elif stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
-                    warnings.append(_nlink_msg(child, st.st_nlink))
+                elif stat.S_ISREG(st.st_mode):
+                    self._preflight_file(dfd, name, st, child, scope)
+                    if st.st_nlink > 1:
+                        warnings.append(_nlink_msg(child, st.st_nlink))
             except (OSError, RecursionError) as exc:
                 errors.append(f"{child}: {exc}")
+
+    def _preflight_file(self, dfd, name, st, child, scope):
+        """Everything mutation needs from a regular file, proven without
+        writing: its mount id is inside the root's scope, it can be pinned
+        (O_PATH) and reopened read-write through /proc. A read-only file is
+        fine when we may chmod it (owner or root), as mutation does. Raises
+        OSError on any failure (the caller records it as a scan error)."""
+        self._check_boundary(scope, st, child, dir_fd=dfd, name=name)
+        pin = self._pin(dfd, name)
+        try:
+            pst = os.fstat(pin)
+            if not stat.S_ISREG(pst.st_mode) or _ident(pst) != _ident(st):
+                raise OSError(errno.ESTALE, "changed while scanning")
+            self._check_boundary(scope, pst, child, fd=pin)
+            try:
+                probe = os.open(f"/proc/self/fd/{pin}", os.O_RDWR | os.O_CLOEXEC)
+            except PermissionError:
+                if os.geteuid() not in (0, pst.st_uid):
+                    raise
+                return   # mutation widens the mode through the pin (we may chmod it)
+            os.close(probe)
+        finally:
+            os.close(pin)
 
     def shred_directory(self, path: str, passes: list, target=None) -> int:
         """Shred everything under path. Returns the number of failures.
 
-        fd-anchored walk: the root is pinned once (O_PATH|O_NOFOLLOW|
+        fd-anchored walk (child directories are opened by name relative to
+        the parent descriptor with O_DIRECTORY|O_NOFOLLOW, then fstat-checked
+        against the entry's lstat; that is the one by-name open left, and it
+        is safe: a directory entry cannot block, and a swap is caught by the
+        identity check or by the per-file pin): the root is pinned once (O_PATH|O_NOFOLLOW|
         O_DIRECTORY; a symlink root is refused), listed through a descriptor
         reopened from that pin, each child directory is opened relative to its
         parent's descriptor with O_NOFOLLOW, and every stat, open, rename and
